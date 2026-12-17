@@ -1790,6 +1790,19 @@ test('member TXT import sends encrypted logins to one selected collection and re
   await enhancements.importLoginText(component, first);
   assert.match(warnings[1], /其他组织\/目录/);
   assert.equal(sent.length, 0);
+  organization.canCreateNewCollections = false;
+  const confirm = component.dialogService.openSimpleDialog;
+  component.dialogService.openSimpleDialog = async (options) => {
+    assert.match(options.content, /忽略群组/);
+    return confirm(options);
+  };
+  await enhancements.importLoginText(component, first);
+  assert.deepEqual(sent.pop(), ['POST', '/organizations/org/collections/target/import-logins',
+    { ciphers: [{ name: 'encrypted' }, { name: 'encrypted' }], collectionIds: ['target', 'target'], requireLeaf: true }, true, false]);
+  component.doImport = (run) => { organization.canCreateNewCollections = true; return run(); };
+  await assert.rejects(enhancements.importLoginText(component, first), /权限已变更/);
+  component.doImport = (run) => run();
+  component.dialogService.openSimpleDialog = confirm;
   controls.fileContents.value = '[a]\n群组: 数据库\n密码: demo\n[b]\n密码: sample';
   await enhancements.importLoginText(component, first);
   assert.deepEqual(sent, [['POST', '/organizations/org/collections/target/import-logins',
@@ -1830,4 +1843,23 @@ test('scoped TXT maps nested groups in record order, rejecting ambiguous and ina
   assert.throws(() => plan('服务器/主机', '数据库'), /数据库/);
   available.push(make('duplicate', child.name));
   assert.throws(() => plan('数据库'), /同名/);
+});
+
+test('only a writable leaf without creation permission can discard TXT groups', () => {
+  const leaf = collection('leaf', '业务/项目', { assigned: true, readOnly: false });
+  const org = { id: 'org', canCreateNewCollections: false };
+  const records = ['服务器', '旧项目/数据库', '', '项目'].map((群组) => ({ name: '登录', 群组 }));
+  const plan = (children = []) => enhancements.scopedLoginImport(records, [leaf, ...children], org, leaf);
+  assert.deepEqual(plan().data.items.map((item) => item.collectionIds), records.map(() => ['leaf']));
+  assert.equal(plan().requireLeaf, true);
+  assert.equal(enhancements.scopedLoginImport(records.slice(2), [leaf], org, leaf).requireLeaf, undefined);
+  const child = collection('child', '业务/项目/服务器', { assigned: true, readOnly: true });
+  assert.throws(() => plan([child]), /无写入权限/);
+  child.readOnly = false;
+  assert.throws(() => plan([child]), /旧项目/);
+  org.canCreateNewCollections = true;
+  assert.throws(() => plan(), /无写入权限/);
+  org.canCreateNewCollections = false;
+  leaf.readOnly = true;
+  assert.throws(() => plan(), /可写/);
 });

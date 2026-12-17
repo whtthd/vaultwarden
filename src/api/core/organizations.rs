@@ -2224,6 +2224,8 @@ use super::ciphers::update_cipher_from_data;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CollectionLogins {
+    #[serde(default, rename = "requireLeaf")]
+    require_leaf: bool,
     #[serde(rename = "collectionIds")]
     collection_ids: Option<Vec<CollectionId>>,
     ciphers: Vec<CipherData>,
@@ -2243,6 +2245,7 @@ async fn import_collection_logins(
         err!("Confirmed organization membership required");
     }
     let CollectionLogins {
+        require_leaf,
         ciphers: items,
         collection_ids,
     } = data.into_inner();
@@ -2253,7 +2256,7 @@ async fn import_collection_logins(
     let user = &headers.user.uuid;
     let logins = items.into_iter().map(|item| item.into_import_login(&org_id, user)).collect::<Result<Vec<_>, _>>()?;
     let destinations = collection_ids.unwrap_or_else(|| vec![col_id.clone(); logins.len()]);
-    CollectionUpdate::import_logins(&org_id, &col_id, user, &logins, &destinations, &conn).await?;
+    CollectionUpdate::import_logins(&org_id, &col_id, user, &logins, &destinations, require_leaf, &conn).await?;
     for login in logins {
         log_event(EventType::CipherCreated, &login.uuid, &org_id, user, headers.device.atype, &headers.ip.ip, &conn)
             .await;

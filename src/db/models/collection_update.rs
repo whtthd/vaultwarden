@@ -91,20 +91,32 @@ impl CollectionUpdate {
         user: &UserId,
         logins: &[Cipher],
         destinations: &[CollectionId],
+        require_leaf: bool,
         conn: &DbConn,
     ) -> EmptyResult {
         conn.run(move |conn| {
-            Self::insert_logins(org_id, target, user, logins, destinations, crate::CONFIG.org_groups_enabled(), conn)
+            Self::insert_logins(
+                org_id,
+                target,
+                user,
+                logins,
+                destinations,
+                require_leaf,
+                crate::CONFIG.org_groups_enabled(),
+                conn,
+            )
         })
         .await
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn insert_logins(
         org_id: &OrganizationId,
         target: &CollectionId,
         user: &UserId,
         logins: &[Cipher],
         destinations: &[CollectionId],
+        require_leaf: bool,
         groups_enabled: bool,
         conn: &mut DbConnInner,
     ) -> EmptyResult {
@@ -144,6 +156,21 @@ impl CollectionUpdate {
                         err!("Invalid collection hierarchy");
                     }
                     cursor = parent;
+                }
+            }
+            // The client cannot see hidden children. Recheck under the hierarchy lock
+            // before accepting a batch whose group paths were discarded.
+            if require_leaf {
+                let edges = collection_parents::table.filter(collection_parents::org_uuid.eq(org_id));
+                if destinations.iter().any(|id| id != target)
+                    || !diesel::select(diesel::dsl::exists(
+                        edges.filter(collection_parents::collection_uuid.eq(target)),
+                    ))
+                    .get_result::<bool>(conn)?
+                    || diesel::select(diesel::dsl::exists(edges.filter(collection_parents::parent_uuid.eq(target))))
+                        .get_result::<bool>(conn)?
+                {
+                    err!("无法确认当前集合为末级集合，请检查群组或刷新后重试。");
                 }
             }
             for (login, destination) in logins.iter().zip(destinations) {

@@ -382,6 +382,7 @@ fn import_batch(conn: &mut DbConnInner, target: &str, items: &[Cipher], groups: 
         &UserId::from("user".to_owned()),
         items,
         &vec![CollectionId::from(target.to_owned()); items.len()],
+        false,
         groups,
         conn,
     )
@@ -458,7 +459,7 @@ fn login_import_checks_each_descendant_before_writing() {
     let batch = [login(), login(), login()];
     let run = |ids: &[&str], conn: &mut DbConnInner| {
         let targets = ids.iter().map(|id| CollectionId::from((*id).to_owned())).collect::<Vec<_>>();
-        CollectionUpdate::insert_logins(&org, &root, &user, &batch, &targets, false, conn)
+        CollectionUpdate::insert_logins(&org, &root, &user, &batch, &targets, false, false, conn)
     };
     for invalid in ["foreign", "sibling", "reserved", "missing"] {
         assert!(run(&["parent", "child", invalid], &mut conn).is_err());
@@ -478,4 +479,40 @@ fn login_import_checks_each_descendant_before_writing() {
             .unwrap();
         assert_eq!(target.to_string(), expected);
     }
+}
+
+#[test]
+fn ignoring_groups_requires_a_known_writable_leaf() {
+    let mut conn = login_database();
+    let target = CollectionId::from("child".to_owned());
+    let run = |conn: &mut DbConnInner| {
+        CollectionUpdate::insert_logins(
+            &OrganizationId::from("org".to_owned()),
+            &target,
+            &UserId::from("user".to_owned()),
+            &[login()],
+            std::slice::from_ref(&target),
+            true,
+            false,
+            conn,
+        )
+    };
+    assert!(run(&mut conn).is_err());
+    conn.batch_execute(
+        "INSERT INTO collection_parents VALUES ('child','org','parent');
+        INSERT INTO collections VALUES ('hidden','org','hidden',NULL);
+        INSERT INTO collection_parents VALUES ('hidden','org','child');",
+    )
+    .unwrap();
+    assert!(run(&mut conn).is_err());
+    conn.batch_execute(
+        "UPDATE collection_parents SET parent_uuid='parent' WHERE collection_uuid='hidden';
+        UPDATE users_collections SET read_only=1 WHERE user_uuid='user';",
+    )
+    .unwrap();
+    assert!(run(&mut conn).is_err());
+    assert_eq!(ciphers::table.count().get_result::<i64>(&mut conn).unwrap(), 5);
+    conn.batch_execute("UPDATE users_collections SET read_only=0 WHERE user_uuid='user'").unwrap();
+    run(&mut conn).unwrap();
+    assert_eq!(ciphers::table.count().get_result::<i64>(&mut conn).unwrap(), 6);
 }

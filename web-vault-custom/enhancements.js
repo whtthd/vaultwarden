@@ -1850,6 +1850,12 @@
     const plan = planLoginImport(records, branch, root, org.id);
     const allowed = new Set(branch.filter((c) => c.type !== 1 && writableLoginCollection(c, org)).map((c) => c.id));
     const invalid = plan.directories.filter((d) => !allowed.has(d.id));
+    if (invalid.length && org.canCreateNewCollections === false && !org.isAdmin &&
+        !available.some((c) => c.name && isDescendant(c, root))) {
+      // The server verifies the hierarchy again, including children invisible to this member.
+      const local = planLoginImport(records.map((record) => ({ ...record, 群组: "" })), branch, root, org.id);
+      return { ...local, requireLeaf: true };
+    }
     if (invalid.length) {
       throw new Error("以下集合不存在或无写入权限，请检查群组：" + invalid.map((d) => d.name).join("、"));
     }
@@ -1893,7 +1899,7 @@
         (group.name && !group.id ? "（新建）" : "") + " " + group.count + " 条").join("，");
       const confirmed = await component.dialogService.openSimpleDialog({
         title: "导入 " + records.length + " 条登录项到「" + (component.organization?.name || "个人密码库") + "」",
-        content: summary +
+        content: (plan.requireLeaf ? "将忽略群组，全部导入当前集合。" : "") + summary +
           "。同名登录项会分别新增，重复导入会产生副本。",
         type: "info", acceptButtonText: "确认导入",
       });
@@ -1911,7 +1917,7 @@
       // Temporary JSON references must never become real vault IDs.
       views.forEach((view, index) => { view.id = directories[index].id ?? null; });
       for (const cipher of result.ciphers) cipher.folderId = null;
-      loginImports.set(result, { userId, organizationId, count: records.length, scoped,
+      loginImports.set(result, { userId, organizationId, count: records.length, scoped, requireLeaf: plan.requireLeaf,
         destinations: scoped ? directories.map(({ id, name }) => ({ id, name, organizationId })) : undefined,
         collectionIds: scoped ? data.items.map((item) => item.collectionIds[0]) : undefined,
         target: target && { id: target.id, name: target.name, organizationId: target.organizationId } });
@@ -1977,6 +1983,10 @@
       const org = (await firstValueFrom(service.vwOrganizations.organizations$(userId))).find((o) => o.id === orgId);
       const existing = await firstValueFrom(service.collectionService.decryptedCollections$(userId));
       const target = writableTarget(existing, org, plan.target);
+      if (plan.requireLeaf && (org.canCreateNewCollections !== false || org.isAdmin ||
+          existing.some((c) => c.name && isDescendant(c, target)))) {
+        throw new Error("集合层级或权限已变更，请重新导入。");
+      }
       for (const destination of plan.destinations) {
         const current = writableTarget(existing, org, destination);
         if (current.id !== target.id && !isDescendant(current, target)) throw new Error("子集合路径已变更。");
@@ -1984,7 +1994,7 @@
       await checkLoginImport(service, userId, orgId, result, request, firstValueFrom);
       return service.importApiService.apiService.send("POST",
         "/organizations/" + encodeURIComponent(orgId) + "/collections/" + encodeURIComponent(target.id) + "/import-logins",
-        { ciphers: request.ciphers, collectionIds: plan.collectionIds }, true, false);
+        { ciphers: request.ciphers, collectionIds: plan.collectionIds, ...(plan.requireLeaf && { requireLeaf: true }) }, true, false);
     }
     if (collections?.length) {
       const organizations = await firstValueFrom(service.vwOrganizations.organizations$(userId));
