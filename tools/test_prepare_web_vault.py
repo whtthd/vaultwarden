@@ -65,6 +65,17 @@ class PreparationTests(unittest.TestCase):
             b'registerMemberCollectionSelector(this,(0,r.WQX)(w.aKT).nativeElement)', patched)
         self.assertIn(b'ngOnDestroy(){window.VaultwardenEnhancements.unregisterMemberCollectionSelector(this)}', patched)
 
+    def test_add_menu_pipe_caches_do_not_overlap_conditional_views(self):
+        patched = patch_bundle(self.bundle)
+        start = patched.index(b'function PA(e,t){', patched.index(b'function vwLoginImportItem('))
+        menu = patched[start:patched.index(b'class xA', start)]
+        # Each property, interpolation and conditional consumes one binding.
+        # A pipe cache overlapping the last conditional duplicates the item on refresh.
+        bindings = menu.count(b'r.Y8G(') + menu.count(b')("') + menu.count(b'r.SpI(') + menu.count(b'r.vxM(')
+        offsets = [int(slot) for slot in re.findall(rb'r\.bMT\(\d+,(\d+),', menu)]
+        self.assertEqual(offsets, list(range(bindings, bindings + 8, 2)))
+        self.assertIn(f'(1,PA,15,{bindings + 8},"div")'.encode(), patched)
+
     @unittest.skipUnless(shutil.which('node'), 'Node.js is needed for compiled collection dialog tests')
     def test_collection_dialog_footer_routes_and_enables_the_current_tabs_save(self):
         patched = patch_bundle(self.bundle)

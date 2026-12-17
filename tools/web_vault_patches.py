@@ -261,6 +261,12 @@ ENHANCEMENT_PATCHES = [
         'r.vxM(t.canCreateCollection()?13:-1)}}class xA',
         'r.vxM(t.canCreateCollection()?13:-1),r.R7$(),r.vxM(t.vwImportTarget?14:-1)}}class xA',
     ),
+    # The new conditional owns binding 16. Shift all four two-slot pipe
+    # caches so the button label cannot overwrite the active import view.
+    ('r.bMT(2,16,t.getButtonLabel())', 'r.bMT(2,17,t.getButtonLabel())'),
+    ('r.bMT(3,18,"organizationIsSuspended")', 'r.bMT(3,19,"organizationIsSuspended")'),
+    ('r.bMT(5,20,t.getButtonLabel())', 'r.bMT(5,21,t.getButtonLabel())'),
+    ('r.bMT(10,22,t.cipherMenuItems$)', 'r.bMT(10,23,t.cipherMenuItems$)'),
     (
         '["fixedWidth","","slot","start",3,"name"]],template:function(e,t){1&e&&(r.nVh(0,QA,5,17,"button",2)(1,PA,14,24,"div")',
         '["fixedWidth","","slot","start",3,"name"],["fixedWidth","","name","bwi-import","slot","start"]],'
