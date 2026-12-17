@@ -1666,6 +1666,19 @@
 
   const loginImports = new WeakMap();
 
+  const loginExample = [
+    "[应用服务器]",
+    "群组：服务器",
+    "用户名：demo",
+    "网址：192.0.2.10:22",
+    "密码：示例密码",
+    "备注：测试环境",
+  ].join("\n");
+
+  function loginImportPlaceholder(format) {
+    return format === "vwlogintxt" ? loginExample : "";
+  }
+
   function parseLoginText(text) {
     const records = [];
     let record, field;
@@ -2342,7 +2355,7 @@
   }
 
   return { start, registerScrollHost, unregisterScrollHost, registerCollectionDialog,
-    parseLoginText, planLoginImport, importLoginText, importPersonal,
+    loginImportPlaceholder, parseLoginText, planLoginImport, importLoginText, importPersonal,
     importDestination, resetImportTarget, collectionImportTarget, openCollectionImport, setupCollectionImport, scopedLoginImport,
     collectionTemplate, missingChildren, applyCollectionTemplate,
     canEditDescendantReaders, saveDescendantReaders, keepReaderDraft,

@@ -212,4 +212,5 @@ app-vault-items tr[appvaultcollectionrow] > td:nth-child(3) > .tw-flex > [bitbad
   display: none;
 }
 .vw-collection-import bit-section:first-of-type h2 { overflow-wrap: anywhere; }
-.vw-collection-import textarea { min-height: 12rem; }
+.vw-collection-import textarea,
+tools-import textarea[formcontrolname="fileContents"][placeholder]:not([placeholder=""]) { min-height: 12rem; }

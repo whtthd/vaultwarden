@@ -998,6 +998,15 @@ test('moving a subtree maintains renamed edges and adopts existing children bene
   await saveCollection(component, top, 'test-user', async (v) => v);
 });
 
+test('the Chinese TXT placeholder is a valid login example and clears for other formats', () => {
+  const example = enhancements.loginImportPlaceholder('vwlogintxt');
+  const records = enhancements.parseLoginText(example);
+  assert.equal(records.length, 1);
+  for (const field of ['name', '群组', '用户名', '网址', '密码', '备注']) assert.ok(records[0][field]);
+  assert.equal(enhancements.loginImportPlaceholder('bitwardenjson'), '');
+  assert.equal(enhancements.loginImportPlaceholder(null), '');
+});
+
 test('grouped TXT preserves all 13 logins, including repeated names, empty fields, and literal credentials', () => {
   const entries = Array.from({ length: 13 }, (_, i) => [
     '[' + (i < 4 ? '角色' + i : i < 9 ? '主机' : i === 12 ? '缓存' : '数据库登录') + ']',

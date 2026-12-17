@@ -345,6 +345,15 @@ ENHANCEMENT_PATCHES = [
         'acceptedFileTypes:["txt"],pasteFormats:["txt"],hasDirectImporter:!1,loaders:[r.a.file]},'
         'bitwardenjson:{name:"Bitwarden (json)",featuredImporter:!0',
     ),
+    # Both import entry points use the same textarea. Reserve binding 3
+    # for its placeholder and move the two translation caches past it.
+    (
+        're.JRh(re.bMT(3,3,"selectImportFile")),re.R7$(4),re.JRh(re.bMT(7,5,"orCopyPasteFileContents"))}}'
+        'function ci(e,t){if(1&e&&(re.nVh(0,ai,1,1,"import-keeper",14),re.nVh(1,li,9,7))',
+        're.JRh(re.bMT(3,4,"selectImportFile")),re.R7$(4),re.JRh(re.bMT(7,6,"orCopyPasteFileContents")),'
+        're.R7$(2),re.Y8G("placeholder",window.VaultwardenEnhancements.loginImportPlaceholder(e.format))}}'
+        'function ci(e,t){if(1&e&&(re.nVh(0,ai,1,1,"import-keeper",14),re.nVh(1,li,9,8))',
+    ),
     (
         'getFormatInstructionTitle(){var e;const t=this.selectedImportOption',
         'getFormatInstructionTitle(){if(this.vwTarget)return '
