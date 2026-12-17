@@ -134,6 +134,16 @@ struct FullCollectionData {
     parent_id: Submitted<Option<CollectionId>>,
     #[serde(default)]
     child_ids: Vec<CollectionId>,
+    #[serde(default)]
+    template_children: Vec<TemplateChild>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemplateChild {
+    name: String,
+    #[serde(default)]
+    child_ids: Vec<CollectionId>,
 }
 
 impl FullCollectionData {
@@ -870,6 +880,13 @@ async fn post_organization_collections(
     if matches!(data.parent_id, Submitted::Omitted) && !data.child_ids.is_empty() {
         err!("An explicit parent is required when attaching child collections");
     }
+    if !data.template_children.is_empty()
+        && (matches!(data.parent_id, Submitted::Omitted)
+            || data.hierarchy_revision.is_none()
+            || data.template_children.iter().any(|child| child.name.is_empty()))
+    {
+        err!("Template children require encrypted names, an explicit parent and a hierarchy revision");
+    }
     let mut hierarchy = CollectionHierarchyChanges {
         revision: data.hierarchy_revision,
         ..Default::default()
@@ -881,22 +898,34 @@ async fn post_organization_collections(
         hierarchy.unknown_paths.push(collection.uuid.clone());
     }
     hierarchy.parents.extend(data.child_ids.into_iter().map(|id| (id, Some(collection.uuid.clone()))));
-    let update = collection_update(collection, data.groups, data.users, &conn).await?;
-    CollectionUpdate::create_all(&org_id, std::slice::from_ref(&update), hierarchy, &conn).await?;
-    let collection = update.collection;
-
-    log_event(
-        EventType::CollectionCreated,
-        &collection.uuid,
-        &org_id,
-        &headers.user.uuid,
-        headers.device.atype,
-        &headers.ip.ip,
-        &conn,
-    )
-    .await;
+    let parent_id = collection.uuid.clone();
+    let mut updates = vec![collection_update(collection, data.groups, data.users, &conn).await?];
+    for child in data.template_children {
+        let collection = Collection::new(org_id.clone(), child.name, None);
+        hierarchy.parents.push((collection.uuid.clone(), Some(parent_id.clone())));
+        hierarchy.parents.extend(child.child_ids.into_iter().map(|id| (id, Some(collection.uuid.clone()))));
+        updates.push(CollectionUpdate {
+            collection,
+            users: None,
+            groups: None,
+        });
+    }
+    CollectionUpdate::create_all(&org_id, &updates, hierarchy, &conn).await?;
+    for update in &updates {
+        log_event(
+            EventType::CollectionCreated,
+            &update.collection.uuid,
+            &org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            &conn,
+        )
+        .await;
+    }
 
     notify_org_vaults(&org_id, &headers.device, &nt, &conn).await;
+    let collection = &updates[0].collection;
     let mut response = collection.to_json_details(&headers.membership.user_uuid, None, &conn).await;
     response["assigned"] = json!(Collection::can_access_collection(&headers.membership, &collection.uuid, &conn).await);
     Ok(Json(response))
@@ -1016,7 +1045,7 @@ async fn put_organization_collection_update(
         err!("This external identifier is reserved for single-item access");
     }
 
-    if !data.child_ids.is_empty() {
+    if !data.child_ids.is_empty() || !data.template_children.is_empty() {
         err!("Use a collection hierarchy update to reparent existing collections");
     }
     let previous = vec![(col_id.clone(), collection.name.clone(), collection.external_id.clone())];

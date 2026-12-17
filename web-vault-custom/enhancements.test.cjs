@@ -998,6 +998,114 @@ test('moving a subtree maintains renamed edges and adopts existing children bene
   await saveCollection(component, top, 'test-user', async (v) => v);
 });
 
+test('grouped TXT preserves all 13 logins, including repeated names, empty fields, and literal credentials', () => {
+  const entries = Array.from({ length: 13 }, (_, i) => [
+    '[' + (i < 4 ? '角色' + i : i < 9 ? '主机' : i === 12 ? '缓存' : '数据库登录') + ']',
+    '群组： ' + (i < 4 ? '测试项目' : i < 9 ? '服务器' : '数据库'),
+    '用户名: ' + ([1, 2, 12].includes(i) ? '' : 'demo' + i),
+    '网址： ' + (i < 4 || i === 12 ? '' : '192.0.2.11:4321'),
+    '密码：  fixture:：' + i + ' ',
+    '备注： ' + (i === 1 ? '示例@编号\r\n第二行' : ''),
+  ].join('\r\n'));
+  const records = enhancements.parseLoginText('\uFEFF' + entries.join('\r\n\r\n'));
+  const root = collection('project', '交付/测试项目');
+  const existing = [root, collection('server', '交付/测试项目/服务器'),
+    collection('other', '交付/测试项目/数据库', { organizationId: 'foreign' })];
+  const { data, groups } = enhancements.planLoginImport(records, existing, root, 'org');
+  assert.deepEqual(groups.map(({ name, count, id }) => [name, count, id]), [
+    ['交付/测试项目', 4, 'project'], ['交付/测试项目/服务器', 5, 'server'], ['交付/测试项目/数据库', 4, undefined],
+  ]);
+  assert.equal(data.items.length, 13);
+  assert.equal(data.items[1].notes, '示例@编号\n第二行');
+  assert.equal(data.items[1].login.username, null);
+  assert.deepEqual(data.items[12].login.uris, []);
+  assert.equal(data.items[9].login.uris[0].uri, '192.0.2.11:4321');
+  assert.deepEqual(data.items.slice(9, 12).map((item) => item.login.username), ['demo9', 'demo10', 'demo11']);
+  for (const [i, item] of data.items.entries()) {
+    assert.equal(item.login.password, ' fixture:：' + i + ' ');
+    assert.deepEqual(item.collectionIds, [data.collections[i < 4 ? 0 : i < 9 ? 1 : 2].id]);
+  }
+});
+
+test('personal imports reuse exact folders and assign empty groups to the chosen folder', () => {
+  const records = enhancements.parseLoginText('[a]\n群组: A/B\n密码: x\n[b]\n群组：\n密码: y');
+  const folder = { id: 'a', name: 'A' };
+  const child = { id: 'b', name: 'A/B' };
+  const { data } = enhancements.planLoginImport(records, [folder, child], folder);
+  assert.deepEqual(data.items.map((item) => item.folderId), ['b', 'a']);
+  assert.deepEqual(data.folders, [child, folder]);
+  assert.equal(data.collections, undefined);
+  assert.throws(() => enhancements.planLoginImport(records, [folder, child, { id: 'c', name: 'A/ B' }], folder), /同名/);
+  assert.throws(() => enhancements.planLoginImport(records, [child], folder), /变更/);
+});
+
+test('invalid text stops the entire import with a line number and no credential in errors', () => {
+  for (const input of ['[]', '密码: fixture', '[abc]\n用户名: fixture', '[a]\n密码: x\n密码: fixture',
+    '[a]\n密码: fixture\n群组： A//B', '[a]\n密码: fixture\nwrong: fixture']) {
+    assert.throws(() => enhancements.parseLoginText('[ok]\n密码: x\n' + input), (error) =>
+      /第 \d+ 行/.test(error.message) && !error.message.includes('fixture'));
+  }
+});
+
+test('preview cancellation and switched accounts stop grouped imports before encryption', async () => {
+  const component = { activeUserId$: 'user', folders$: [], formGroup: { controls: {
+    targetSelector: {}, file: { value: new Blob(['[a]\n密码： fixture']) }, fileContents: {},
+  } }, toastService: { showToast: ({ message }) => messages.push(message) },
+  dialogService: { openSimpleDialog: async (options) => {
+    assert.doesNotMatch(JSON.stringify(options), /fixture/);
+    if (confirm) component.activeUserId$ = 'another';
+    return confirm;
+  } } };
+  const messages = [];
+  let confirm = false;
+  await enhancements.importLoginText(component, async (value) => value);
+  assert.deepEqual(messages, []);
+  confirm = true;
+  await enhancements.importLoginText(component, async (value) => value);
+  assert.match(messages[0], /切换/);
+  component.formGroup.controls.file.value = new Blob(['[a]\n密码： ', new Uint8Array([0xff])]);
+  await enhancements.importLoginText(component, async (value) => value);
+  assert.match(messages[1], /UTF-8/);
+});
+
+test('applying an edited template only adds missing encrypted children under the chosen parent', async () => {
+  const parent = collection('parent', '项目');
+  const existing = [parent, collection('server', '项目/服务器'), collection('leaf', '项目/数据库/子级')];
+  const writes = [];
+  const service = {
+    collectionAdminViews$: () => snapshot(existing.slice()),
+    encrypt: async (model) => {
+      assert.equal(model.name, '项目/数据库');
+      return { name: 'encrypted' };
+    },
+    apiService: {
+      send: async (method, url, payload) => {
+        assert.equal(method, 'POST');
+        assert.equal(url, '/ciphers/import-organization?organizationId=org');
+        writes.push(payload);
+        existing.push(collection('db', '项目/数据库'));
+      },
+      getManyCollectionsWithAccessDetails: async () => ({ data: [] }),
+    },
+  };
+  const state = { userId: 'user', firstValueFrom: async (value) => value,
+    component: { collectionAdminService: service, activeUserId$: 'user', destroyRef: {}, organization: () => ({ id: 'org' }) } };
+  const template = enhancements.collectionTemplate('项目模板', ['服务器', '数据库']);
+  assert.equal(await enhancements.applyCollectionTemplate(state, parent, template.children), 1);
+  assert.equal(await enhancements.applyCollectionTemplate(state, parent, template.children), 0);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].collections, [{ name: 'encrypted', parentId: 'parent', childIds: ['leaf'] }]);
+  assert.match(writes[0].hierarchyRevision, /^[a-f0-9]{64}$/);
+  assert.deepEqual(writes[0].ciphers, []);
+  const edited = enhancements.collectionTemplate('项目模板', ['数据库', '平台账号']);
+  assert.deepEqual(enhancements.missingChildren(parent, edited.children, existing).map((c) => c.name), ['项目/平台账号']);
+  assert.deepEqual(existing.map((c) => c.id), ['parent', 'server', 'leaf', 'db']);
+  assert.throws(() => enhancements.collectionTemplate('重复', ['Café', 'Cafe\u0301 ']), /重复/);
+  assert.throws(() => enhancements.collectionTemplate('错误', ['A/B']), /名称/);
+  assert.throws(() => enhancements.collectionTemplate('错误', []), /名称/);
+  assert.throws(() => enhancements.missingChildren(parent, edited.children, []), /父集合/);
+});
+
 test('organization import identifies existing and same-batch parents without sending decrypted paths', async () => {
   const existing = snapshot([collection('old-root', 'Root'), collection('leaf', 'Root/New/Mid/Leaf'),
     collection('lower', 'Root/New/Mid/Leaf/Lower'), collection('reserved', 'Root/New/Reserved',

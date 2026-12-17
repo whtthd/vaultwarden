@@ -972,9 +972,10 @@
     }
   }
 
-  function registerCollectionDialog(component) {
+  function registerCollectionDialog(component, userId, firstValueFrom, EncString, accessSelections) {
     if (dialogs.has(component)) return;
-    const state = { component, selected: new Set(), collections: undefined, openingSnapshots: new Map(),
+    const state = { component, userId, firstValueFrom, EncString, accessSelections,
+      selected: new Set(), collections: undefined, openingSnapshots: new Map(),
       subjects: [], revocations: new Map() };
     dialogs.set(component, state);
     component.vwSaveDescendantReaders = () => saveDescendantReaders(component);
@@ -1015,6 +1016,7 @@
       name.removeValidators(validator);
       state.panel?.remove();
       state.readerPanel?.remove();
+      state.template?.panel.remove();
       state.note?.remove();
       dialogs.delete(component);
     });
@@ -1112,7 +1114,7 @@
     const state = dialogs.get(component);
     if (!canEditDescendantReaders(component)) throw new Error("仅组织所有者或管理员可分配子集合只读角色。");
     const change = readerChanges(state?.readers);
-    if (!change || state.savingReaders || state.saving) return;
+    if (!change || state.savingReaders || state.saving || state.applyingTemplate) return;
     state.savingReaders = true;
     state.readerSaveMessage = "正在保存角色…";
     state.readerPanel?.querySelectorAll("input").forEach((input) => { input.disabled = true; });
@@ -1145,14 +1147,238 @@
     }
   }
 
+  function collectionTemplate(name, children) {
+    const title = name.trim().normalize("NFC");
+    const names = children.map((child) => child.trim().normalize("NFC"));
+    if (!title) throw new Error("请填写模板名称。");
+    if (!names.length || names.some((child) => !child || child.includes("/"))) {
+      throw new Error("请逐行填写子集合名称，名称中不能包含 /。");
+    }
+    if (new Set(names).size !== names.length) throw new Error("子集合名称重复。");
+    return { name: title, children: names };
+  }
+
+  function missingChildren(parent, children, collections) {
+    const find = directoryIndex(collections.filter((c) => c.organizationId === parent.organizationId));
+    if (parent.id && find(parent.name)?.id !== parent.id) throw new Error("父集合已变更，请重新打开集合。");
+    return children.map((child) => ({ name: parent.name + "/" + child,
+      organizationId: parent.organizationId, users: [], groups: [] })).filter((model) => !find(model.name));
+  }
+
+  async function refreshCreatedChildren(component, orgId, userId, existing) {
+    const service = component.collectionAdminService;
+    // The organization import returns no created IDs. Reconcile only new entries in the local vault.
+    const known = new Set(existing.map((c) => c.id));
+    try {
+      const response = await service.apiService.getManyCollectionsWithAccessDetails(orgId);
+      for (const collection of response.data) {
+        if (!known.has(collection.id)) await service.updateLocalCollections(collection, userId);
+      }
+    } catch {
+      component.toastService.showToast({ variant: "warning", message: "子集合已创建，请同步密码库查看。" });
+    }
+  }
+
+  async function applyCollectionTemplate(state, parent, children) {
+    const { component, firstValueFrom, userId } = state;
+    const service = component.collectionAdminService;
+    const orgId = parent.organizationId;
+    const existing = await firstValueFrom(service.collectionAdminViews$(orgId, userId));
+    const models = missingChildren(parent, children, existing);
+    if (!models.length) return 0;
+    const collections = await Promise.all(models.map((model) => service.encrypt(model, userId, false)));
+    setImportParents(models, collections, existing, orgId);
+    const revision = await hierarchyRevision(existing);
+    if (await firstValueFrom(component.activeUserId$) !== userId || component.organization()?.id !== orgId ||
+        component.destroyRef.destroyed) throw new Error("账号或组织已切换，请重新打开集合。");
+    await service.apiService.send("POST", "/ciphers/import-organization?organizationId=" + orgId,
+      { collections, ciphers: [], collectionRelationships: [], hierarchyRevision: revision }, true, false);
+    await refreshCreatedChildren(component, orgId, userId, existing);
+    return models.length;
+  }
+
+  async function openTemplateStore(state, orgId) {
+    const { firstValueFrom, userId, EncString, component } = state;
+    const service = component.collectionAdminService;
+    const key = "vaultwarden:templates:" + userId + ":" + orgId;
+    const keys = await firstValueFrom(service.keyService.orgKeys$(userId));
+    const orgKey = keys?.[orgId];
+    if (!orgKey) throw new Error("无法获取组织密钥。");
+    let snapshot = win.localStorage.getItem(key);
+    const templates = snapshot === null
+      ? [collectionTemplate("私有化项目", ["服务器", "数据库", "远程连接", "平台账号"])]
+      : JSON.parse(await service.encryptService.decryptString(new EncString(snapshot), orgKey))
+        .map((template) => collectionTemplate(template.name, template.children));
+    function checkVersion() {
+      if (win.localStorage.getItem(key) !== snapshot) throw new Error("模板已在其他页面变更，请重新打开集合。");
+    }
+    async function save(next) {
+      const value = await service.encryptService.encryptString(JSON.stringify(next), orgKey);
+      checkVersion();
+      win.localStorage.setItem(key, value.encryptedString);
+      snapshot = value.encryptedString;
+    }
+    return { templates, save, checkVersion };
+  }
+
+  function renderTemplatePanel(state, anchor, orgId) {
+    if (state.template?.orgId !== orgId) {
+      state.template?.panel.remove();
+      state.template = undefined;
+    }
+    if (!anchor || !orgId) return;
+    if (state.template) {
+      if (!state.template.panel.isConnected) anchor.after(state.template.panel);
+      return;
+    }
+    const panel = element("fieldset", "vw-template-panel");
+    panel.append(element("legend", "", "子集合模板"));
+    const status = element("p", "vw-access-hint", "正在读取模板…");
+    status.setAttribute("role", "status");
+    panel.append(status);
+    anchor.after(panel);
+    const model = { panel, orgId };
+    state.template = model;
+    openTemplateStore(state, orgId).then((store) => {
+      if (model !== state.template || state.component.destroyRef.destroyed) return;
+      model.store = store;
+      populateTemplatePanel(state, model, status);
+    }).catch(() => { status.textContent = "无法读取本机模板，请检查浏览器存储或重新打开集合。"; });
+  }
+
+  function populateTemplatePanel(state, model, status) {
+    const { panel, store } = model;
+    const { component } = state;
+    const actions = element("div", "vw-access-controls");
+    const select = element("select");
+    select.setAttribute("aria-label", "子集合模板");
+    actions.append(select);
+    const editor = element("div", "vw-template-editor");
+    const title = element("input");
+    const names = element("textarea");
+    names.rows = 4;
+    for (const [label, field] of [["模板名称", title], ["子集合名称，每行一个", names]]) {
+      const wrapper = element("label", "", label);
+      wrapper.append(field);
+      editor.append(wrapper);
+    }
+    editor.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target === title) event.preventDefault();
+    });
+    editor.append(element("p", "vw-access-hint", "模板加密保存在本机浏览器，限当前账号和组织使用。更改仅影响后续创建。"));
+    const buttons = element("div", "vw-access-controls");
+    editor.append(buttons);
+    status.before(actions, editor);
+    function button(row, label, action) {
+      const node = element("button", "vw-access-button", label);
+      node.type = "button";
+      node.addEventListener("click", async () => {
+        if (panel.disabled) return;
+        panel.disabled = true;
+        try {
+          store.checkVersion();
+          await action();
+        } catch (error) {
+          status.textContent = error.message || "操作失败，请刷新后重试。";
+        } finally {
+          panel.disabled = false;
+        }
+      });
+      row.append(node);
+      return node;
+    }
+    function choose() {
+      model.selected = store.templates.find((item) => item.name === select.value);
+      editor.hidden = true;
+      edit.disabled = remove.disabled = !model.selected;
+      if (apply) apply.disabled = !model.selected;
+      const hint = component.editMode ? "点击“创建子集合”立即补齐缺少的目录。" : "保存集合时创建，已有的子集合将跳过。";
+      status.textContent = model.selected ? model.selected.children.join("、") + "。" + hint : "";
+    }
+    function refresh(selected) {
+      select.replaceChildren();
+      for (const name of ["", ...store.templates.map((item) => item.name)]) {
+        const option = element("option", "", name || "不使用模板");
+        option.value = name;
+        select.append(option);
+      }
+      select.value = selected || "";
+      choose();
+    }
+    function editTemplate(template) {
+      model.editing = template;
+      title.value = template?.name || "";
+      names.value = template?.children.join("\n") || "";
+      editor.hidden = false;
+      if (apply) apply.disabled = true;
+      status.textContent = "";
+      title.focus();
+    }
+    select.addEventListener("change", choose);
+    const apply = component.editMode && button(actions, "创建子集合", async () => {
+      const parent = component.collection();
+      // The upstream access selector marks itself dirty when it initializes.
+      const { name, parent: location, access } = component.formGroup.controls;
+      const path = location.value ? location.value + "/" + name.value : name.value;
+      const grants = (items) => items.map(({ type, id, permission }) => [type, id, permission].join(":"))
+        .sort().join(",");
+      if (path !== parent.name || grants(access.value) !== grants(state.accessSelections(parent)) ||
+          state.saving || state.savingReaders || readerChanges(state.readers) || state.revocations.size) {
+        throw new Error("请先保存当前集合的修改，再应用模板。");
+      }
+      state.applyingTemplate = true;
+      try {
+        const count = await applyCollectionTemplate(state, parent, model.selected.children);
+        if (!count) {
+          status.textContent = "模板中的子集合均已存在。";
+          return;
+        }
+        component.toastService.showToast({ variant: "success", message: "已创建 " + count + " 个子集合。" });
+        component.close("saved");
+      } finally {
+        state.applyingTemplate = false;
+      }
+    });
+    button(actions, "新增模板", () => editTemplate());
+    const edit = button(actions, "编辑模板", () => editTemplate(model.selected));
+    const remove = button(actions, "删除模板", async () => {
+      if (!await component.dialogService.openSimpleDialog({ title: "删除模板？", type: "warning",
+        content: "将删除本机模板「" + model.selected.name + "」。已创建的集合将保留。", acceptButtonText: "删除模板" })) return;
+      const next = store.templates.filter((item) => item !== model.selected);
+      await store.save(next);
+      store.templates = next;
+      refresh();
+    });
+    button(buttons, "保存模板", async () => {
+      const template = collectionTemplate(title.value, names.value.trim().split(/\r?\n/));
+      if (store.templates.some((item) => item !== model.editing && item.name === template.name)) {
+        throw new Error("已经有同名模板。");
+      }
+      const next = store.templates.slice();
+      if (model.editing) next[next.indexOf(model.editing)] = template;
+      else next.push(template);
+      await store.save(next);
+      store.templates = next;
+      refresh(template.name);
+    });
+    button(buttons, "取消编辑", choose);
+    refresh();
+  }
+
   function renderDialog(state) {
     const component = state.component;
     const original = component.collection();
-    if (!component.editMode || component.dialogReadonly || !original) return;
+    if (component.dialogReadonly) return;
     const host = [...win.document.querySelectorAll("app-collection-dialog")].find((e) =>
       !e.vwDialog || e.vwDialog === component);
     if (!host) return;
     host.vwDialog = component;
+    const org = component.organization();
+    const eligible = org?.canCreateNewCollections && org.canViewAllCollections &&
+      (!component.editMode || (original && ordinaryCollection(original)));
+    const anchor = host.querySelector('[formcontrolname="parent"]')?.closest("bit-form-field");
+    renderTemplatePanel(state, anchor, eligible ? org.id : undefined);
+    if (!component.editMode || !original) return;
     const descendants = (state.collections || []).filter((c) => isDescendant(c, original))
       .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
     const nameInput = host.querySelector('input[formcontrolname="name"]');
@@ -1344,6 +1570,7 @@
 
   async function saveCollection(component, edited, userId, firstValueFrom) {
     const state = dialogs.get(component);
+    if (state?.applyingTemplate) throw new Error("正在创建子集合，请稍候。");
     await state?.refreshSavedCollections?.();
     const selected = [...state?.selected || []];
     const revocations = [...state?.revocations.values() || []];
@@ -1412,20 +1639,197 @@
     const collections = await firstValueFrom(component.allCollections$);
     const message = collectionPathError(model, collections);
     if (message) throw new Error(message);
-    const node = { id: Symbol("new collection"), organizationId: model.organizationId, name: model.name };
-    const tree = collectionHierarchy([...collections, node], model.organizationId);
-    const parentId = tree.parentId(node);
-    const childIds = tree.nodes.filter((c) => isDescendant(c, node) && tree.parentId(c) === node.id)
-      .map((c) => c.id);
+    const state = dialogs.get(component);
+    const template = state?.template;
+    let children = [];
+    if (template?.selected) {
+      if (template.orgId !== model.organizationId || state.userId !== userId) throw new Error("账号或组织已切换。");
+      template.store.checkVersion();
+      children = missingChildren(model, template.selected.children, collections);
+    }
     const service = component.collectionAdminService;
-    const request = await service.encrypt(model, userId, false);
-    request.parentId = parentId;
-    request.hierarchyRevision = await hierarchyRevision(dialogs.get(component)?.openingSnapshots.get(model.organizationId) ?? collections);
-    if (childIds.length) request.childIds = childIds;
+    const models = [model, ...children];
+    const encrypted = await Promise.all(models.map((entry) => service.encrypt(entry, userId, false)));
+    setImportParents(models, encrypted, collections, model.organizationId);
+    const request = encrypted[0];
+    request.hierarchyRevision = await hierarchyRevision(state?.openingSnapshots.get(model.organizationId) ?? collections);
+    if (children.length) {
+      request.templateChildren = encrypted.slice(1).map(({ name, childIds }) => ({ name, childIds }));
+      if (await firstValueFrom(component.activeUserId$) !== userId) throw new Error("账号已切换。");
+    }
     const response = await service.apiService.postCollection(model.organizationId, request);
     model.id = response.id;
     await service.updateLocalCollections(response, userId);
+    if (children.length) await refreshCreatedChildren(component, model.organizationId, userId, collections);
     return response;
+  }
+
+  const loginImports = new WeakMap();
+
+  function parseLoginText(text) {
+    const records = [];
+    let record, field;
+    const lines = text.replace(/^\uFEFF/, "").split(/\r\n?|\n/);
+    for (const [index, line] of lines.entries()) {
+      const title = line.trim().match(/^\[(.*)\]$/);
+      if (title) {
+        if (!title[1].trim()) throw new Error("第 " + (index + 1) + " 行的登录项名称为空。");
+        record = { name: title[1].trim(), line: index + 1 };
+        records.push(record);
+        field = undefined;
+        continue;
+      }
+      const match = line.match(/^\s*(群组|用户名|网址|密码|备注)\s*[:：] ?(.*)$/);
+      if (record && match) {
+        field = match[1];
+        if (Object.hasOwn(record, field)) throw new Error("第 " + (index + 1) + " 行的字段重复。");
+        // One optional separator space belongs to the format. Preserve remaining password spaces.
+        record[field] = field === "密码" || field === "备注" ? match[2] : match[2].trim();
+      } else if (field === "备注") {
+        record.备注 += "\n" + line;
+      } else if (line.trim()) {
+        throw new Error("第 " + (index + 1) + " 行无法识别，请检查 [名称] 和字段格式。");
+      }
+    }
+    if (!records.length) throw new Error("请选择文件或粘贴以 [名称] 开头的登录项。");
+    for (const item of records) {
+      if (!Object.hasOwn(item, "密码")) throw new Error("第 " + item.line + " 行开始的登录项缺少密码字段。");
+      if (item.群组 && item.群组.split("/").some((part) => !part.trim())) {
+        throw new Error("第 " + item.line + " 行开始的登录项包含空的群组路径。");
+      }
+    }
+    return records;
+  }
+
+  function directoryIndex(directories) {
+    const paths = new Map();
+    for (const directory of directories) {
+      if (!directory.id || !ordinaryCollection(directory)) continue;
+      if (directory.decryptionFailure || !directory.name) throw new Error("部分目录无法解密，请刷新后再试。");
+      const key = collectionPathKey(directory.name);
+      paths.set(key, paths.has(key) ? null : directory);
+    }
+    return (name) => {
+      const directory = paths.get(collectionPathKey(name));
+      if (directory === null) throw new Error("目标位置有多个同名目录，请先处理重名。");
+      return directory;
+    };
+  }
+
+  function planLoginImport(records, existing, target, organizationId) {
+    const find = directoryIndex(existing.filter((entry) => !organizationId || entry.organizationId === organizationId));
+    if (target && find(target.name)?.id !== target.id) throw new Error("所选目录已变更，请重新选择。");
+    const destinations = new Map();
+    const base = target?.name || "";
+    const prefix = collectionPathKey(base);
+    const items = records.map((record) => {
+      const group = collectionPathKey(record.群组 || "");
+      let path = group;
+      if (base) {
+        if (!group || group === prefix || group === prefix.split("/").at(-1)) path = base;
+        else path = base + "/" + (group.startsWith(prefix + "/") ? group.slice(prefix.length + 1) : group);
+      }
+      if (!destinations.has(path)) {
+        const current = path && find(path);
+        destinations.set(path, { name: current?.name || path, id: current?.id, count: 0 });
+      }
+      const destination = destinations.get(path);
+      destination.count++;
+      const item = { type: 1, name: record.name, favorite: false,
+        notes: record.备注?.replace(/\n+$/, "") || null,
+        login: { username: record.用户名 || null, password: record.密码,
+          uris: record.网址 ? [{ uri: record.网址, match: null }] : [] } };
+      if (path) {
+        destination.reference ??= destination.id || globalThis.crypto.randomUUID();
+        if (organizationId) item.collectionIds = [destination.reference];
+        else item.folderId = destination.reference;
+      }
+      return item;
+    });
+    const groups = [...destinations.values()];
+    const directories = groups.filter((group) => group.name);
+    const data = { encrypted: false, items };
+    data[organizationId ? "collections" : "folders"] = directories.map(({ name, reference }) => ({ id: reference, name }));
+    return { groups, directories, data };
+  }
+
+  async function readLoginFile(file) {
+    // Replacement characters from a lossy decode would silently change passwords.
+    try {
+      const bytes = await file.arrayBuffer();
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new Error("无法读取文件，请使用 UTF-8 编码的 TXT 文件或粘贴文本。");
+    }
+  }
+
+  async function importLoginText(component, firstValueFrom) {
+    const { importService: service, organizationId, formGroup: { controls } } = component;
+    const target = controls.targetSelector.value;
+    let result;
+    try {
+      const userId = await firstValueFrom(component.activeUserId$);
+      if (!userId || (organizationId && component.organization?.id !== organizationId)) {
+        throw new Error("请重新选择目标密码库。");
+      }
+      if (organizationId && target?.type === component.DefaultCollectionType) {
+        throw new Error("请选择普通集合，或切换到个人密码库导入文件夹。");
+      }
+      const file = controls.file.value;
+      const records = parseLoginText(file ? await readLoginFile(file) : controls.fileContents.value || "");
+      const existing = organizationId && component.organization.canViewAllCollections
+        ? await firstValueFrom(service.vwCollections.collectionAdminViews$(organizationId, userId))
+        : await firstValueFrom(organizationId ? component.collections$ : component.folders$);
+      const { groups, directories, data } = planLoginImport(records, existing, target, organizationId);
+      if (organizationId && directories.some((d) => !d.id) && !component.organization.canCreateNewCollections) {
+        throw new Error("部分群组需要新建集合，请由有创建权限的成员导入。");
+      }
+      const summary = groups.map((group) => (group.name || "未分配") +
+        (group.name && !group.id ? "（新建）" : "") + " " + group.count + " 条").join("，");
+      const confirmed = await component.dialogService.openSimpleDialog({
+        title: "导入 " + records.length + " 条登录项到「" + (component.organization?.name || "个人密码库") + "」",
+        content: summary + "。同名登录项会分别新增，重复导入会产生副本。",
+        type: "info", acceptButtonText: "确认导入",
+      });
+      if (!confirmed) return;
+      if (component.organizationId !== organizationId || controls.targetSelector.value !== target ||
+          await firstValueFrom(component.activeUserId$) !== userId) throw new Error("导入目标已切换，请重新导入。");
+      const importer = service.getImporter("bitwardenjson", async () => null, organizationId);
+      result = await importer.parse(JSON.stringify(data));
+      const views = organizationId ? result.collections : result.folders;
+      const relations = organizationId ? result.collectionRelationships : result.folderRelationships;
+      if (views.length !== directories.length || result.ciphers.length !== records.length ||
+          relations.length !== directories.reduce((total, d) => total + d.count, 0)) {
+        throw new Error("登录项和目录对应关系不完整，请检查导入内容。");
+      }
+      // Temporary JSON references must never become real vault IDs.
+      views.forEach((view, index) => { view.id = directories[index].id ?? null; });
+      for (const cipher of result.ciphers) cipher.folderId = null;
+      loginImports.set(result, { userId, organizationId, count: records.length, target });
+    } catch (error) {
+      component.toastService.showToast({ variant: "error", message: error.message || "无法读取登录项。" });
+      return;
+    }
+    await component.doImport(async () => {
+      const imported = await service.importImportResult(result, organizationId, null,
+        component.organization?.canAccessImport && component.isFromAC);
+      controls.fileContents.reset();
+      controls.file.reset();
+      return imported;
+    });
+  }
+
+  async function checkLoginImport(service, userId, orgId, result, request, firstValueFrom) {
+    const plan = loginImports.get(result);
+    if (!plan) return;
+    const account = await firstValueFrom(service.accountService.activeAccount$);
+    if (account?.id !== plan.userId || userId !== plan.userId || orgId !== (plan.organizationId ?? undefined) ||
+        request.ciphers.length !== plan.count) throw new Error("账号、组织或可导入的登录项已变更，请重新导入。");
+  }
+
+  async function importPersonal(service, userId, result, request, firstValueFrom) {
+    await checkLoginImport(service, userId, undefined, result, request, firstValueFrom);
+    return service.importApiService.postImportCiphers(request);
   }
 
   function setImportParents(plain, encrypted, existing, organizationId) {
@@ -1458,13 +1862,21 @@
     return true;
   }
 
-  async function importOrganization(service, orgId, userId, collections, request, firstValueFrom) {
+  async function importOrganization(service, orgId, userId, collections, request, firstValueFrom, result) {
     if (collections?.length) {
       const organizations = await firstValueFrom(service.vwOrganizations.organizations$(userId));
       const org = organizations.find((o) => o.id === orgId);
       if (!org) throw new Error("当前账号无法访问导入的组织。");
       if (org.canViewAllCollections) {
         const existing = await firstValueFrom(service.vwCollections.collectionAdminViews$(orgId, userId));
+        const plan = loginImports.get(result);
+        if (plan) {
+          const find = directoryIndex(existing.filter((c) => c.organizationId === orgId));
+          if ((plan.target && find(plan.target.name)?.id !== plan.target.id) ||
+              collections.some((c) => find(c.name)?.id !== (c.id ?? undefined))) {
+            throw new Error("集合已变更，请重新确认导入位置。");
+          }
+        }
         if (setImportParents(collections, request.collections, existing, orgId)) {
           request.hierarchyRevision = await hierarchyRevision(existing);
         }
@@ -1472,6 +1884,7 @@
       const account = await firstValueFrom(service.accountService.activeAccount$);
       if (account?.id !== userId) throw new Error("当前账号已切换，请重新导入。");
     }
+    await checkLoginImport(service, userId, orgId, result, request, firstValueFrom);
     return service.importApiService.postImportOrganizationCiphers(orgId, request);
   }
 
@@ -1820,6 +2233,8 @@
   }
 
   return { start, registerScrollHost, unregisterScrollHost, registerCollectionDialog,
+    parseLoginText, planLoginImport, importLoginText, importPersonal,
+    collectionTemplate, missingChildren, applyCollectionTemplate,
     canEditDescendantReaders, saveDescendantReaders, keepReaderDraft,
     saveCollection, createCollection, importOrganization, collectionPathError, nestedCollectionTraverse,
     planCollectionUpdate, accessDelta, applyDelta, isDescendant, navigationKey,

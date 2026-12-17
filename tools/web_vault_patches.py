@@ -200,7 +200,7 @@ ENHANCEMENT_PATCHES = [
         'this.formGroup.patchValue({selectedOrg:this.params.organizationId},{emitEvent:!1}),this.organizationSelected',
         'this.params.showOrgSelector&&this.showOrgSelector.set(!0),'
         'this.formGroup.patchValue({selectedOrg:this.params.organizationId},{emitEvent:!1}),'
-        'window.VaultwardenEnhancements.registerCollectionDialog(this),this.organizationSelected',
+        'window.VaultwardenEnhancements.registerCollectionDialog(this,e,v._,i(3588).ky,Me),this.organizationSelected',
     ),
     (
         'this.collectionAdminService.update(c,u)',
@@ -227,8 +227,29 @@ ENHANCEMENT_PATCHES = [
         'this.vwCollections=vwImportInject(vwImportCollections),this.importOptions=ii.eV,this.sdkImporters=',
     ),
     (
+        'bitwardenjson:{name:"Bitwarden (json)",featuredImporter:!0',
+        'vwlogintxt:{name:"分组登录项（中文 TXT）",featuredImporter:!0,isBrowser:!1,'
+        'acceptedFileTypes:["txt"],pasteFormats:["txt"],hasDirectImporter:!1,loaders:[r.a.file]},'
+        'bitwardenjson:{name:"Bitwarden (json)",featuredImporter:!0',
+    ),
+    (
+        'getFormatInstructionTitle(){var e;const t=this.selectedImportOption',
+        'getFormatInstructionTitle(){if(this.format==="vwlogintxt")return '
+        '"每条以 [名称] 开头，逐行填写群组、用户名、网址、密码和备注。群组按所选位置归类。";'
+        'var e;const t=this.selectedImportOption',
+    ),
+    (
+        'if(!(yield this.validateImport()))return;const t=this.isKeeperFormat?',
+        'if(!(yield this.validateImport()))return;if(this.format==="vwlogintxt")return '
+        'yield window.VaultwardenEnhancements.importLoginText(this,u._);const t=this.isKeeperFormat?',
+    ),
+    (
+        'yield this.importApiService.postImportCiphers(i)',
+        'yield window.VaultwardenEnhancements.importPersonal(this,t,e,i,n._)',
+    ),
+    (
         'yield this.importApiService.postImportOrganizationCiphers(t,r)',
-        'yield window.VaultwardenEnhancements.importOrganization(this,t,i,e.collections,r,n._)',
+        'yield window.VaultwardenEnhancements.importOrganization(this,t,i,e.collections,r,n._,e)',
     ),
     (
         'this.selectionList.formArray.disabled?t([]):t(e))})}registerOnChange(e)',
