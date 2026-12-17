@@ -1724,3 +1724,101 @@ test('revoking the last direct grant cannot submit disabled group-derived or pro
   assert.equal(raw.length, 2);
   assert.deepEqual(notifications, [[]]);
 });
+
+test('only the TXT picker adds ordinary writable collections for editors', () => {
+  const org = { id: 'org', isAdmin: false };
+  const target = collection('target', 'A', { assigned: true, readOnly: false, manage: false });
+  const eligible = (overrides) => enhancements.importDestination({ ...target, ...overrides }, org, 'vwlogintxt');
+  assert.equal(eligible({ hidePasswords: true }), true);
+  for (const patch of [{ readOnly: true }, { assigned: false }, { decryptionFailure: true },
+    { organizationId: 'other' }, { vwStructuralOnly: true }, { externalId: 'vaultwarden:item-access:target' }]) {
+    assert.equal(eligible(patch), false);
+  }
+  assert.equal(enhancements.importDestination(target, org, 'bitwardenjson'), false);
+  const targetSelector = { value: target, setValue(value) { this.value = value; } };
+  const controls = { targetSelector, format: { value: 'bitwardenjson' } };
+  enhancements.resetImportTarget({ formGroup: { controls } }, 'org', [org]);
+  assert.equal(targetSelector.value, null);
+});
+
+test('member TXT import sends encrypted logins to one selected collection and rechecks the target', async () => {
+  const target = collection('target', '项目/数据库', { assigned: true, readOnly: false });
+  const organization = { id: 'org', name: '测试组织', isAdmin: false };
+  const first = async (value) => value;
+  const sent = [], warnings = [];
+  const collectionService = { decryptedCollections$: () => [target] };
+  const service = {
+    accountService: { activeAccount$: { id: 'member' } },
+    vwOrganizations: { organizations$: () => [organization] },
+    collectionService,
+    importApiService: { apiService: { send: async (...args) => sent.push(args) } },
+    getImporter: () => ({ parse: async (raw) => {
+      const { items, collections } = JSON.parse(raw);
+      assert.deepEqual(collections, [{ id: 'target', name: target.name }]);
+      assert.ok(items.every((item) => item.collectionIds.join() === 'target'));
+      return { ciphers: items, collections, collectionRelationships: items.map((_, i) => [i, 0]) };
+    } }),
+    importImportResult: async (result) => {
+      const request = { ciphers: result.ciphers.map(() => ({ name: 'encrypted' })) };
+      return enhancements.importOrganization(service, 'org', 'member', result.collections, request, first, result);
+    },
+  };
+  const controls = { file: { reset() {} }, targetSelector: { value: null },
+    fileContents: { value: '[a]\n群组: 其他组织/目录\n密码: demo\n[b]\n密码: sample', reset() {} } };
+  const component = {
+    organization, organizationId: 'org', activeUserId$: 'member', importService: service, collectionService,
+    DefaultCollectionType: 1, formGroup: { controls }, doImport: (run) => run(),
+    toastService: { showToast: ({ message }) => warnings.push(message) },
+    dialogService: { openSimpleDialog: async ({ content }) => {
+      assert.match(content, /项目\/数据库 2 条/);
+      assert.doesNotMatch(content, /其他组织|demo|sample/);
+      return true;
+    } },
+  };
+  await enhancements.importLoginText(component, first);
+  assert.match(warnings[0], /可写/);
+  controls.targetSelector.value = target;
+  await enhancements.importLoginText(component, first);
+  assert.match(warnings[1], /其他组织\/目录/);
+  assert.equal(sent.length, 0);
+  controls.fileContents.value = '[a]\n群组: 数据库\n密码: demo\n[b]\n密码: sample';
+  await enhancements.importLoginText(component, first);
+  assert.deepEqual(sent, [['POST', '/organizations/org/collections/target/import-logins',
+    { ciphers: [{ name: 'encrypted' }, { name: 'encrypted' }], collectionIds: ['target', 'target'] }, true, false]]);
+  component.doImport = (run) => { target.readOnly = true; return run(); };
+  await assert.rejects(enhancements.importLoginText(component, first), /可写/);
+  assert.equal(sent.length, 1);
+});
+
+test('collection Add shortcut fixes the full path and excludes inaccessible selections', async () => {
+  const org = { id: 'org', name: '演示', enabled: true };
+  const node = collection('root', '项目', { fullName: '省/市/项目', assigned: true, readOnly: false });
+  const opened = [];
+  const header = { activeOrganization: org, collection: { node }, filter: { collectionId: 'root' },
+    canCreateCipher: true, accountService: { activeAccount$: { id: 'user' } },
+    dialogService: { open: (_, options) => opened.push(options.data.vwTarget) } };
+  await enhancements.openCollectionImport(header, {}, async (v) => v);
+  assert.equal(opened[0].label, '演示 / 省/市/项目');
+  for (const patch of [{ readOnly: true }, { type: 1 }, { id: 'stale' }, { vwStructuralOnly: true },
+    { externalId: 'vaultwarden:item-access:root' }]) {
+    assert.equal(enhancements.collectionImportTarget({ ...header, collection: { node: { ...node, ...patch } } }), null);
+  }
+  assert.equal(enhancements.collectionImportTarget({ ...header, collection: undefined }), null);
+});
+
+test('scoped TXT maps nested groups in record order, rejecting ambiguous and inaccessible paths', () => {
+  const make = (id, name) => collection(id, name, { assigned: true, readOnly: false });
+  const root = make('root', '部门/项目');
+  const child = make('db', '部门/项目/数据库');
+  const deep = make('host', '部门/项目/服务器/主机');
+  const available = [root, child, deep, make('other', '部门/项目二/数据库')];
+  const plan = (...groups) => enhancements.scopedLoginImport(groups.map((群组) => ({ 群组, name: '重复' })),
+    available, { id: 'org' }, root);
+  assert.deepEqual(plan('数据库', '服务器/主机', '项目', '', '部门/项目/数据库').data.items.map(i => i.collectionIds[0]),
+    ['db', 'host', 'root', 'root', 'db']);
+  assert.throws(() => plan('数据库', '主机'), /主机/);
+  child.readOnly = true;
+  assert.throws(() => plan('服务器/主机', '数据库'), /数据库/);
+  available.push(make('duplicate', child.name));
+  assert.throws(() => plan('数据库'), /同名/);
+});

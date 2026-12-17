@@ -207,3 +207,9 @@ app-vault-items tr[appvaultcollectionrow] > td:nth-child(3) > .tw-flex > [bitbad
   .vw-member-inherited { padding-left: calc(var(--vw-depth) * 0.5rem + 1.5rem); }
   .vw-member-bulk-actions > button { font-size: 0.8rem; }
 }
+.vw-collection-import bit-section:first-of-type bit-card,
+.vw-collection-import bit-section:last-of-type bit-form-field:has([formcontrolname="source"]) {
+  display: none;
+}
+.vw-collection-import bit-section:first-of-type h2 { overflow-wrap: anywhere; }
+.vw-collection-import textarea { min-height: 12rem; }

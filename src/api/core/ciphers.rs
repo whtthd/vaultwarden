@@ -426,35 +426,91 @@ async fn enforce_personal_ownership_policy(data: Option<&CipherData>, headers: &
     Ok(())
 }
 
+// Strip client-generated response metadata from nested cipher arrays.
+fn clean_cipher_data(mut json_data: Value) -> Value {
+    if let Some(items) = json_data.as_array_mut() {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("response");
+        }
+    }
+    json_data
+}
+
+impl CipherData {
+    pub(super) fn into_import_login(mut self, org_id: &OrganizationId, user: &UserId) -> ApiResult<Cipher> {
+        if self.r#type != 1
+            || !self.login.as_ref().is_some_and(Value::is_object)
+            || self.name.is_empty()
+            || self.encrypted_for != *user
+            || self.organization_id.as_ref() != Some(org_id)
+            || self.id.is_some()
+            || self.folder_id.is_some()
+            || self.attachments2.as_ref().is_some_and(|items| !items.is_empty())
+            || self.attachments.as_ref().is_some_and(|items| items != &json!({}))
+        {
+            err!("Expected a new login encrypted for the current user and organization");
+        }
+        let mut cipher = Cipher::new(1, self.name.clone());
+        cipher.organization_uuid = Some(org_id.clone());
+        self.apply_fields(&mut cipher)?;
+        Ok(cipher)
+    }
+
+    fn apply_fields(&mut self, cipher: &mut Cipher) -> EmptyResult {
+        let type_data_opt = match self.r#type {
+            1 => self.login.take(),
+            2 => self.secure_note.take(),
+            3 => self.card.take(),
+            4 => self.identity.take(),
+            5 => self.ssh_key.take(),
+            6 => self.bank_account.take(),
+            7 => self.drivers_license.take(),
+            8 => self.passport.take(),
+            _ => err!("Invalid type"),
+        };
+
+        let type_data = if let Some(mut data) = type_data_opt {
+            // Remove the 'Response' key from the base object.
+            if let Some(data_obj) = data.as_object_mut() {
+                data_obj.remove("response");
+            }
+            // Remove the 'Response' key from every Uri.
+            if data["uris"].is_array() {
+                data["uris"] = clean_cipher_data(data["uris"].clone());
+            }
+            data
+        } else {
+            err!("Data missing")
+        };
+
+        cipher.key = self.key.take();
+        cipher.name = std::mem::take(&mut self.name);
+        cipher.notes = self.notes.take();
+        cipher.fields = self.fields.take().map(|f| clean_cipher_data(f).to_string());
+        cipher.data = type_data.to_string();
+        cipher.password_history = self.password_history.take().map(|f| f.to_string());
+        cipher.reprompt =
+            self.reprompt.filter(|r| *r == RepromptType::None as i32 || *r == RepromptType::Password as i32);
+
+        Ok(())
+    }
+}
+
 pub async fn update_cipher_from_data(
     cipher: &mut Cipher,
-    data: CipherData,
+    mut data: CipherData,
     headers: &Headers,
     shared_to_collections: Option<Vec<CollectionId>>,
     conn: &DbConn,
     nt: &Notify<'_>,
     ut: UpdateType,
 ) -> EmptyResult {
-    // Cleanup cipher data, like removing the 'Response' key.
-    // This key is somewhere generated during Javascript so no way for us this fix this.
-    // Also, upstream only retrieves keys they actually want to store, and thus skip the 'Response' key.
-    // We do not mind which data is in it, the keep our model more flexible when there are upstream changes.
-    // But, we at least know we do not need to store and return this specific key.
-    fn clean_cipher_data(mut json_data: Value) -> Value {
-        if let Some(items) = json_data.as_array_mut() {
-            for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                item.remove("response");
-            }
-        }
-        json_data
-    }
-
     enforce_personal_ownership_policy(Some(&data), headers, conn).await?;
 
     // Check that the client isn't updating an existing cipher with stale data.
     // And only perform this check when not importing ciphers, else the date/time check will fail.
     if ut != UpdateType::None
-        && let Some(dt) = data.last_known_revision_date
+        && let Some(dt) = data.last_known_revision_date.take()
     {
         match NaiveDateTime::parse_from_str(&dt, "%+") {
             // ISO 8601 format
@@ -480,7 +536,7 @@ pub async fn update_cipher_from_data(
     // Check if this cipher is being transferred from a personal to an organization vault
     let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
 
-    if let Some(org_id) = data.organization_id {
+    if let Some(org_id) = data.organization_id.take() {
         match Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, conn).await {
             None => err!("You don't have permission to add item to organization"),
             Some(member) => {
@@ -514,7 +570,7 @@ pub async fn update_cipher_from_data(
     }
 
     // Modify attachments name and keys when rotating
-    if let Some(attachments) = data.attachments2 {
+    if let Some(attachments) = data.attachments2.take() {
         for (id, attachment) in attachments {
             let Some(mut saved_att) = Attachment::find_by_id(&id, conn).await else {
                 // Warn and continue here.
@@ -539,40 +595,7 @@ pub async fn update_cipher_from_data(
         }
     }
 
-    let type_data_opt = match data.r#type {
-        1 => data.login,
-        2 => data.secure_note,
-        3 => data.card,
-        4 => data.identity,
-        5 => data.ssh_key,
-        6 => data.bank_account,
-        7 => data.drivers_license,
-        8 => data.passport,
-        _ => err!("Invalid type"),
-    };
-
-    let type_data = if let Some(mut data) = type_data_opt {
-        // Remove the 'Response' key from the base object.
-        if let Some(data_obj) = data.as_object_mut() {
-            data_obj.remove("response");
-        }
-        // Remove the 'Response' key from every Uri.
-        if data["uris"].is_array() {
-            data["uris"] = clean_cipher_data(data["uris"].clone());
-        }
-        data
-    } else {
-        err!("Data missing")
-    };
-
-    cipher.key = data.key;
-    cipher.name = data.name;
-    cipher.notes = data.notes;
-    cipher.fields = data.fields.map(|f| clean_cipher_data(f).to_string());
-    cipher.data = type_data.to_string();
-    cipher.password_history = data.password_history.map(|f| f.to_string());
-    cipher.reprompt = data.reprompt.filter(|r| *r == RepromptType::None as i32 || *r == RepromptType::Password as i32);
-
+    data.apply_fields(cipher)?;
     cipher.save(conn).await?;
     cipher.move_to_folder(data.folder_id, &headers.user.uuid, conn).await?;
     cipher.set_favorite(data.favorite, &headers.user.uuid, conn).await?;

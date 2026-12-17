@@ -347,3 +347,135 @@ fn hierarchy_revision_checks_the_ordinary_encrypted_collection_snapshot() {
     conn.batch_execute("UPDATE collections SET name='new encrypted name' WHERE uuid='child';").unwrap();
     assert!(hierarchy.check_revision(&org, &mut conn).is_err());
 }
+
+fn login_database() -> DbConnInner {
+    let mut conn = database();
+    conn.batch_execute(
+        "CREATE TABLE organizations (uuid TEXT PRIMARY KEY, name TEXT);
+         INSERT INTO organizations VALUES ('org','demo');
+         CREATE TABLE collection_parents (collection_uuid TEXT PRIMARY KEY, org_uuid TEXT, parent_uuid TEXT);
+         ALTER TABLE users_organizations ADD COLUMN status INTEGER DEFAULT 2;
+         ALTER TABLE users_organizations ADD COLUMN atype INTEGER DEFAULT 2;
+         ALTER TABLE users_organizations ADD COLUMN access_all BOOL DEFAULT 0;
+         ALTER TABLE groups ADD COLUMN access_all BOOL DEFAULT 0;
+         CREATE TABLE groups_users (groups_uuid TEXT, users_organizations_uuid TEXT);
+         ALTER TABLE ciphers ADD COLUMN created_at TIMESTAMP;
+         ALTER TABLE ciphers ADD COLUMN user_uuid TEXT;
+         ALTER TABLE ciphers ADD COLUMN key TEXT;
+         ALTER TABLE ciphers ADD COLUMN name TEXT;
+         ALTER TABLE ciphers ADD COLUMN notes TEXT;
+         ALTER TABLE ciphers ADD COLUMN fields TEXT;
+         ALTER TABLE ciphers ADD COLUMN password_history TEXT;
+         ALTER TABLE ciphers ADD COLUMN reprompt INTEGER;
+         INSERT INTO collections VALUES ('reserved','org','reserved','vaultwarden:item-access:reserved');
+         INSERT INTO users_collections VALUES ('user','child',0,1,0), ('user','parent',1,0,0),
+           ('user','foreign',0,0,0), ('user','reserved',0,0,0);",
+    )
+    .unwrap();
+    conn
+}
+
+fn import_batch(conn: &mut DbConnInner, target: &str, items: &[Cipher], groups: bool) -> EmptyResult {
+    CollectionUpdate::insert_logins(
+        &OrganizationId::from("org".to_owned()),
+        &CollectionId::from(target.to_owned()),
+        &UserId::from("user".to_owned()),
+        items,
+        &vec![CollectionId::from(target.to_owned()); items.len()],
+        groups,
+        conn,
+    )
+}
+
+fn login() -> Cipher {
+    let mut item = Cipher::new(1, "encrypted".to_owned());
+    item.organization_uuid = Some(OrganizationId::from("org".to_owned()));
+    item
+}
+
+#[test]
+fn editor_can_import_only_to_the_selected_collection() {
+    let mut conn = login_database();
+    let batch: Vec<_> = (0..13).map(|_| login()).collect();
+    import_batch(&mut conn, "child", &batch, false).unwrap();
+    assert_eq!(ciphers::table.count().get_result::<i64>(&mut conn).unwrap(), 18);
+    assert_eq!(
+        ciphers_collections::table
+            .filter(ciphers_collections::collection_uuid.eq("child"))
+            .count()
+            .get_result::<i64>(&mut conn)
+            .unwrap(),
+        14
+    );
+    assert_eq!(collections::table.count().get_result::<i64>(&mut conn).unwrap(), 4);
+    assert_eq!(users_collections::table.count().get_result::<i64>(&mut conn).unwrap(), 5);
+}
+
+#[test]
+fn limited_import_rolls_back_invalid_batches_and_rechecks_access() {
+    let mut conn = login_database();
+    for target in ["parent", "foreign", "reserved", "missing"] {
+        assert!(import_batch(&mut conn, target, &[login()], false).is_err());
+    }
+    let mut note = login();
+    note.atype = 2;
+    assert!(import_batch(&mut conn, "child", &[login(), note], false).is_err());
+    let mut conflict = login();
+    conflict.uuid = CipherId::from("login".to_owned());
+    assert!(import_batch(&mut conn, "child", &[login(), conflict], false).is_err());
+    for status in [-1, 0, 1] {
+        conn.batch_execute(&format!("UPDATE users_organizations SET status={status}")).unwrap();
+        assert!(import_batch(&mut conn, "child", &[login()], false).is_err());
+    }
+    conn.batch_execute(
+        "UPDATE users_organizations SET status=2;
+        DELETE FROM users_collections WHERE user_uuid='user';
+        INSERT INTO groups_users VALUES ('foreign-group','member'), ('group','member');
+        INSERT INTO collections_groups VALUES ('child','foreign-group',0,0,0), ('child','group',1,0,0);",
+    )
+    .unwrap();
+    assert!(import_batch(&mut conn, "child", &[login()], true).is_err());
+    conn.batch_execute("UPDATE collections_groups SET read_only=0").unwrap();
+    assert!(import_batch(&mut conn, "child", &[login()], false).is_err());
+    assert_eq!(ciphers::table.count().get_result::<i64>(&mut conn).unwrap(), 5);
+    assert_eq!(ciphers_collections::table.count().get_result::<i64>(&mut conn).unwrap(), 1);
+    import_batch(&mut conn, "child", &[login()], true).unwrap();
+}
+
+#[test]
+fn login_import_checks_each_descendant_before_writing() {
+    let mut conn = login_database();
+    conn.batch_execute(
+        "UPDATE users_collections SET read_only=0 WHERE collection_uuid='parent';
+         INSERT INTO collections VALUES ('deep','org','deep',NULL), ('sibling','org','other',NULL);
+         INSERT INTO collection_parents VALUES ('child','org','parent'),('deep','org','child');
+         INSERT INTO users_collections VALUES ('user','deep',0,0,0),('user','sibling',0,0,0);",
+    )
+    .unwrap();
+    let org = OrganizationId::from("org".to_owned());
+    let root = CollectionId::from("parent".to_owned());
+    let user = UserId::from("user".to_owned());
+    let batch = [login(), login(), login()];
+    let run = |ids: &[&str], conn: &mut DbConnInner| {
+        let targets = ids.iter().map(|id| CollectionId::from((*id).to_owned())).collect::<Vec<_>>();
+        CollectionUpdate::insert_logins(&org, &root, &user, &batch, &targets, false, conn)
+    };
+    for invalid in ["foreign", "sibling", "reserved", "missing"] {
+        assert!(run(&["parent", "child", invalid], &mut conn).is_err());
+    }
+    assert!(run(&["parent", "child"], &mut conn).is_err());
+    conn.batch_execute("UPDATE users_collections SET read_only=1 WHERE collection_uuid='deep'").unwrap();
+    let valid = ["parent", "child", "deep"];
+    assert!(run(&valid, &mut conn).is_err());
+    assert_eq!(ciphers::table.count().get_result::<i64>(&mut conn).unwrap(), 5);
+    conn.batch_execute("UPDATE users_collections SET read_only=0 WHERE collection_uuid='deep'").unwrap();
+    run(&valid, &mut conn).unwrap();
+    for (item, expected) in batch.iter().zip(valid) {
+        let target = ciphers_collections::table
+            .filter(ciphers_collections::cipher_uuid.eq(&item.uuid))
+            .select(ciphers_collections::collection_uuid)
+            .first::<CollectionId>(&mut conn)
+            .unwrap();
+        assert_eq!(target.to_string(), expected);
+    }
+}

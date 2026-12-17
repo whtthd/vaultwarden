@@ -66,6 +66,7 @@ pub fn routes() -> Vec<Route> {
         delete_member,
         bulk_delete_member,
         post_org_import,
+        import_collection_logins,
         list_policies,
         list_policies_token,
         get_dummy_master_password_policy,
@@ -2220,6 +2221,47 @@ async fn bulk_public_keys(
 use super::ciphers::CipherData;
 use super::ciphers::update_cipher_from_data;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionLogins {
+    #[serde(rename = "collectionIds")]
+    collection_ids: Option<Vec<CollectionId>>,
+    ciphers: Vec<CipherData>,
+}
+
+// The URL fixes the root. Each login may target that collection or one of its writable descendants.
+#[post("/organizations/<org_id>/collections/<col_id>/import-logins", data = "<data>")]
+async fn import_collection_logins(
+    org_id: OrganizationId,
+    col_id: CollectionId,
+    headers: OrgMemberHeaders,
+    data: Json<CollectionLogins>,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    if headers.membership.org_uuid != org_id || headers.membership.status != MembershipStatus::Confirmed as i32 {
+        err!("Confirmed organization membership required");
+    }
+    let CollectionLogins {
+        ciphers: items,
+        collection_ids,
+    } = data.into_inner();
+    if items.is_empty() {
+        err!("No logins to import");
+    }
+    Cipher::validate_cipher_data(&items)?;
+    let user = &headers.user.uuid;
+    let logins = items.into_iter().map(|item| item.into_import_login(&org_id, user)).collect::<Result<Vec<_>, _>>()?;
+    let destinations = collection_ids.unwrap_or_else(|| vec![col_id.clone(); logins.len()]);
+    CollectionUpdate::import_logins(&org_id, &col_id, user, &logins, &destinations, &conn).await?;
+    for login in logins {
+        log_event(EventType::CipherCreated, &login.uuid, &org_id, user, headers.device.atype, &headers.ip.ip, &conn)
+            .await;
+    }
+    notify_org_vaults(&org_id, &headers.device, &nt, &conn).await;
+    Ok(())
+}
+
 // The import endpoint only ever uses the name/id/external_id of a collection.
 // Bitwarden's own server ignores `groups`/`users` here too, so do not make them
 // mandatory: clients are free to leave them out.
@@ -2278,6 +2320,18 @@ async fn post_org_import(
     // Since we check for the size of the encrypted note length, we need to do that here to pre-validate it.
     // TODO: See if we can optimize the whole cipher adding/importing and prevent duplicate code and checks.
     Cipher::validate_cipher_data(&data.ciphers)?;
+
+    // A limited importer must have an explicit writable destination for every item.
+    let mut assigned = vec![false; data.ciphers.len()];
+    for relation in &data.collection_relationships {
+        if relation.key >= assigned.len() || relation.value >= data.collections.len() {
+            err!(Compact, "Invalid collection relationship");
+        }
+        assigned[relation.key] = true;
+    }
+    if !headers.membership.has_full_access() && assigned.contains(&false) {
+        err!(Compact, "Every item requires a writable collection");
+    }
 
     let existing_collections: HashMap<CollectionId, Collection> =
         Collection::find_by_organization(&org_id, &conn).await.into_iter().map(|c| (c.uuid.clone(), c)).collect();
@@ -2361,8 +2415,7 @@ async fn post_org_import(
             &nt,
             UpdateType::None,
         )
-        .await
-        .ok();
+        .await?;
         ciphers.push(cipher.uuid);
     }
 

@@ -226,6 +226,113 @@ ENHANCEMENT_PATCHES = [
         'this.sdkService=u,this.vwOrganizations=vwImportInject(vwImportOrg),'
         'this.vwCollections=vwImportInject(vwImportCollections),this.importOptions=ii.eV,this.sdkImporters=',
     ),
+    # Recompute destinations when switching between TXT and upstream formats.
+    (
+        '17231(e,t,i){"use strict";i.d(t,{P:()=>di});var n=i(46758)',
+        '17231(e,t,i){"use strict";i.d(t,{P:()=>di});const vwStartWith=i(34949).Z,'
+        'vwImportData=i(88744).Qs,vwFirstValue=i(68108)._;var n=i(46758)',
+    ),
+    (
+        '(0,m.v)(this.collectionService.decryptedCollections$(e)),(0,v.T)(([e,t])=>'
+        'e.filter(e=>t.some(t=>t.organizationId===e.id&&t.manage))',
+        '(0,m.v)(this.collectionService.decryptedCollections$(e),this.formGroup.controls.format.valueChanges'
+        '.pipe(vwStartWith(this.formGroup.controls.format.value))),(0,v.T)(([e,t,r])=>'
+        'e.filter(e=>t.some(t=>window.VaultwardenEnhancements.importDestination(t,e,r)))',
+    ),
+    # Collection shortcut in the native Add menu. The extra embedded view
+    # follows the existing collection item and uses its menu-button directive.
+    (
+        'selectors:[["vault-new-cipher-menu"]],inputs:{canCreateCipher:',
+        'selectors:[["vault-new-cipher-menu"]],inputs:{vwImportTarget:"vwImportTarget",canCreateCipher:',
+    ),
+    (
+        'function PA(e,t){var i;if(1&e){const e=r.RV6();r.j41(0,"div")(1,"button",5)',
+        'function vwLoginImportItem(e,t){if(1&e){const view=r.RV6();r.j41(0,"button",7),'
+        'r.bIt("click",function(){n.eBV(view);const menu=r.XpG(2);'
+        'return n.Njj(menu.cipherAdded.emit("vwlogintxt"))}),r.nrm(1,"bit-icon",11),'
+        'r.EFF(2," 批量导入登录项"),r.k0s()}}'
+        'function PA(e,t){var i;if(1&e){const e=r.RV6();r.j41(0,"div")(1,"button",5)',
+    ),
+    (
+        'r.nVh(13,DA,5,7,"button",6),r.k0s()()',
+        'r.nVh(13,DA,5,7,"button",6),r.nVh(14,vwLoginImportItem,3,0,"button",6),r.k0s()()',
+    ),
+    (
+        'r.vxM(t.canCreateCollection()?13:-1)}}class xA',
+        'r.vxM(t.canCreateCollection()?13:-1),r.R7$(),r.vxM(t.vwImportTarget?14:-1)}}class xA',
+    ),
+    (
+        '["fixedWidth","","slot","start",3,"name"]],template:function(e,t){1&e&&(r.nVh(0,QA,5,17,"button",2)(1,PA,14,24,"div")',
+        '["fixedWidth","","slot","start",3,"name"],["fixedWidth","","name","bwi-import","slot","start"]],'
+        'template:function(e,t){1&e&&(r.nVh(0,QA,5,17,"button",2)(1,PA,15,25,"div")',
+    ),
+    (
+        'E.nVh(6,kG,2,5,"div",4)',
+        'E.nVh(6,kG,2,6,"div",4)',
+    ),
+    (
+        '("canCreateCollection",e.canCreateCollections)("disabled",e.isOrganizationSuspended)}}class QG',
+        '("canCreateCollection",e.canCreateCollections)("disabled",e.isOrganizationSuspended)'
+        '("vwImportTarget",window.VaultwardenEnhancements.collectionImportTarget(e))}}class QG',
+    ),
+    (
+        'addCipher(e){this.onAddCipher.emit(e)}openAddItemDialog()',
+        'addCipher(e){if(e==="vwlogintxt")return window.VaultwardenEnhancements.openCollectionImport(this,SM,u._);'
+        'this.onAddCipher.emit(e)}openAddItemDialog()',
+    ),
+    # Reuse the upstream import dialog with a fixed destination and TXT format.
+    # Vaultwarden can return a batch-level error without a numbered record.
+    (
+        'handleServerError(e,t){if(null==e.validationErrors)return new Error(e.message);',
+        'handleServerError(e,t){if(null==e.validationErrors)return new Error(e.message);'
+        'if(Object.keys(e.validationErrors).some(key=>!/^\\w+\\[\\d+\\]/.test(key)))'
+        'return new Error(e.getSingleMessage()||e.message);',
+    ),
+    (
+        'E.JRh(E.bMT(3,8,"importNoun"))',
+        'E.JRh(t.data?.vwTarget?"批量导入登录项":E.bMT(3,8,"importNoun"))',
+    ),
+    (
+        'this.DefaultCollectionType=I.it.DefaultUserCollection',
+        'this.vwTarget=(0,r.WQX)(vwImportData,{optional:!0})?.vwTarget,'
+        'this.vwTarget&&(0,r.WQX)(re.aKT).nativeElement.classList.add("vw-collection-import"),'
+        'this.DefaultCollectionType=I.it.DefaultUserCollection',
+    ),
+    (
+        'yield this.importMetadataService.init(),this.setImportOptions()',
+        'if(this.vwTarget)return window.VaultwardenEnhancements.setupCollectionImport(this);'
+        'yield this.importMetadataService.init(),this.setImportOptions()',
+    ),
+    (
+        're.JRh(re.bMT(7,27,"destination"))',
+        're.JRh(t.vwTarget?t.vwTarget.label:re.bMT(7,27,"destination"))',
+    ),
+    (
+        'this.submit=()=>Tt(this,void 0,void 0,function*(){var e;yield this.asyncValidatorsFinished()',
+        'this.submit=()=>Tt(this,void 0,void 0,function*(){var e;if(this.vwTarget)return yield '
+        'window.VaultwardenEnhancements.importLoginText(this,vwFirstValue);yield this.asyncValidatorsFinished()',
+    ),
+    (
+        're.JRh(re.bMT(33,39,"data"))',
+        're.JRh(t.vwTarget?"分组登录项（中文 TXT）":re.bMT(33,39,"data"))',
+    ),
+    # Under the personal-ownership policy, keep the format picker available
+    # when the member's only eligible destination requires TXT.
+    (
+        'this._importBlockedByPolicy=e,e&&0==t.length&&this.formGroup.disable(),'
+        'e&&t.length>0&&this.formGroup.controls.vaultSelector.setValue(t[0].id)',
+        'this._importBlockedByPolicy=e,e&&0==t.length&&(this.isFromAC?this.formGroup.disable():'
+        'this.formGroup.controls.vaultSelector.setErrors({required:!0})),'
+        'e&&t.length>0&&this.formGroup.controls.vaultSelector.setValue(t[0].id)',
+    ),
+    (
+        'this.formGroup.controls.targetSelector.setValue(null),this.formGroup.controls.targetSelector.enable(),'
+        'r&&(this.collections$=this.collectionService.decryptedCollections$(e).pipe((0,v.T)(e=>'
+        'e.filter(e=>e.organizationId===r&&e.manage)',
+        'window.VaultwardenEnhancements.resetImportTarget(this,r,s),this.formGroup.controls.targetSelector.enable(),'
+        'r&&(this.collections$=this.collectionService.decryptedCollections$(e).pipe((0,v.T)(e=>'
+        'e.filter(e=>window.VaultwardenEnhancements.importDestination(e,s.find(t=>t.id===r),this.formGroup.controls.format.value))',
+    ),
     (
         'bitwardenjson:{name:"Bitwarden (json)",featuredImporter:!0',
         'vwlogintxt:{name:"分组登录项（中文 TXT）",featuredImporter:!0,isBrowser:!1,'
@@ -234,8 +341,10 @@ ENHANCEMENT_PATCHES = [
     ),
     (
         'getFormatInstructionTitle(){var e;const t=this.selectedImportOption',
-        'getFormatInstructionTitle(){if(this.format==="vwlogintxt")return '
-        '"每条以 [名称] 开头，逐行填写群组、用户名、网址、密码和备注。群组按所选位置归类。";'
+        'getFormatInstructionTitle(){if(this.vwTarget)return '
+        '"群组留空时导入当前集合。填写已有子集合的相对路径，例如“数据库/备份”，即可分组导入。";'
+        'if(this.format==="vwlogintxt")return '
+        '"每条以 [名称] 开头，逐行填写群组、用户名、网址、密码和备注。普通成员可按群组导入已有可写子集合。";'
         'var e;const t=this.selectedImportOption',
     ),
     (

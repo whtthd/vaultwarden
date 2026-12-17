@@ -1711,7 +1711,7 @@
     }
     return (name) => {
       const directory = paths.get(collectionPathKey(name));
-      if (directory === null) throw new Error("目标位置有多个同名目录，请先处理重名。");
+      if (directory === null) throw new Error("目标位置有多个同名目录，请先处理重名：" + name);
       return directory;
     };
   }
@@ -1763,12 +1763,96 @@
     }
   }
 
+  function writableLoginCollection(collection, org) {
+    return !!org && collection.organizationId === org.id && !!collection.id &&
+      ordinaryCollection(collection) && !collection.decryptionFailure &&
+      !collection.id.startsWith(structuralPrefix) && collection.readOnly === false &&
+      !!(collection.assigned || collection.manage);
+  }
+
+  function collectionImportTarget(header) {
+    const collection = header.collection?.node;
+    const org = header.activeOrganization;
+    if (!collection || !org?.enabled || header.loading || !header.canCreateCipher ||
+        header.filter?.collectionId !== collection.id || collection.type === 1 ||
+        !collectionPath(collection) || !writableLoginCollection(collection, org)) return null;
+    return collection;
+  }
+
+  async function openCollectionImport(header, dialog, firstValueFrom) {
+    const collection = collectionImportTarget(header);
+    if (!collection) return;
+    const org = header.activeOrganization;
+    const account = await firstValueFrom(header.accountService.activeAccount$);
+    if (!account?.id || collectionImportTarget(header) !== collection || header.activeOrganization !== org) return;
+    const name = collectionPath(collection);
+    const vwTarget = { id: collection.id, name, organizationId: org.id, userId: account.id,
+      label: org.name + " / " + name };
+    header.dialogService.open(dialog, { data: { vwTarget } });
+  }
+
+  function setupCollectionImport(component) {
+    const target = component.vwTarget;
+    component.organizationId = target.organizationId;
+    component.format = "vwlogintxt";
+    component.featuredImportSources = [];
+    component.importSources = [];
+    component.formGroup.patchValue({ vaultSelector: target.organizationId, targetSelector: target,
+      source: component.format, format: component.format });
+  }
+
+  function importDestination(collection, org, format) {
+    if (!org || collection.organizationId !== org.id) return false;
+    if (format !== "vwlogintxt" || org.isAdmin) return !!collection.manage;
+    return writableLoginCollection(collection, org);
+  }
+
+  function resetImportTarget(component, vault, organizations) {
+    const { targetSelector, vaultSelector, format } = component.formGroup.controls;
+    const org = organizations.find((o) => o.id === vault);
+    // A format change may remove the selected organization from the available options.
+    if (vault && vault !== "myVault" && !org) {
+      vaultSelector.setValue(null, { emitEvent: false });
+      vaultSelector.setErrors({ required: true });
+      component.organizationId = undefined;
+    }
+    const selected = targetSelector.value;
+    if (selected && (vault === "myVault" ? !selected.organizationId : importDestination(selected, org, format.value))) return;
+    targetSelector.setValue(null);
+  }
+
+  function writableTarget(collections, org, target) {
+    if (!target || !org || org.enabled === false) throw new Error("请选择一个当前可写的集合。");
+    const current = collections.find((c) => c.id === target.id && writableLoginCollection(c, org));
+    if (!current || current.type === 1 || current.name !== target.name || target.organizationId !== org.id) {
+      throw new Error("请选择一个当前可写的集合。");
+    }
+    return current;
+  }
+
+  function scopedLoginImport(records, available, org, target) {
+    const root = writableTarget(available, org, target);
+    const branch = available.filter((c) => c.organizationId === org.id && ordinaryCollection(c) &&
+      !c.decryptionFailure && (c.id === root.id || isDescendant(c, root)));
+    const plan = planLoginImport(records, branch, root, org.id);
+    const allowed = new Set(branch.filter((c) => c.type !== 1 && writableLoginCollection(c, org)).map((c) => c.id));
+    const invalid = plan.directories.filter((d) => !allowed.has(d.id));
+    if (invalid.length) {
+      throw new Error("以下集合不存在或无写入权限，请检查群组：" + invalid.map((d) => d.name).join("、"));
+    }
+    return plan;
+  }
+
   async function importLoginText(component, firstValueFrom) {
     const { importService: service, organizationId, formGroup: { controls } } = component;
     const target = controls.targetSelector.value;
     let result;
     try {
       const userId = await firstValueFrom(component.activeUserId$);
+      const fixed = component.vwTarget;
+      if (fixed && (fixed !== target || fixed.userId !== userId || fixed.organizationId !== organizationId)) {
+        throw new Error("账号或集合已切换，请重新打开批量导入。");
+      }
       if (!userId || (organizationId && component.organization?.id !== organizationId)) {
         throw new Error("请重新选择目标密码库。");
       }
@@ -1777,10 +1861,18 @@
       }
       const file = controls.file.value;
       const records = parseLoginText(file ? await readLoginFile(file) : controls.fileContents.value || "");
-      const existing = organizationId && component.organization.canViewAllCollections
-        ? await firstValueFrom(service.vwCollections.collectionAdminViews$(organizationId, userId))
-        : await firstValueFrom(organizationId ? component.collections$ : component.folders$);
-      const { groups, directories, data } = planLoginImport(records, existing, target, organizationId);
+      const scoped = !!fixed || (!!organizationId && !component.organization.isAdmin);
+      let plan;
+      if (scoped) {
+        const available = await firstValueFrom(component.collectionService.decryptedCollections$(userId));
+        plan = scopedLoginImport(records, available, component.organization, target);
+      } else {
+        const existing = organizationId && component.organization.canViewAllCollections
+          ? await firstValueFrom(service.vwCollections.collectionAdminViews$(organizationId, userId))
+          : await firstValueFrom(organizationId ? component.collections$ : component.folders$);
+        plan = planLoginImport(records, existing, target, organizationId);
+      }
+      const { groups, directories, data } = plan;
       if (organizationId && directories.some((d) => !d.id) && !component.organization.canCreateNewCollections) {
         throw new Error("部分群组需要新建集合，请由有创建权限的成员导入。");
       }
@@ -1788,11 +1880,12 @@
         (group.name && !group.id ? "（新建）" : "") + " " + group.count + " 条").join("，");
       const confirmed = await component.dialogService.openSimpleDialog({
         title: "导入 " + records.length + " 条登录项到「" + (component.organization?.name || "个人密码库") + "」",
-        content: summary + "。同名登录项会分别新增，重复导入会产生副本。",
+        content: summary +
+          "。同名登录项会分别新增，重复导入会产生副本。",
         type: "info", acceptButtonText: "确认导入",
       });
       if (!confirmed) return;
-      if (component.organizationId !== organizationId || controls.targetSelector.value !== target ||
+      if (component.destroyRef?.destroyed || component.organizationId !== organizationId || controls.targetSelector.value !== target ||
           await firstValueFrom(component.activeUserId$) !== userId) throw new Error("导入目标已切换，请重新导入。");
       const importer = service.getImporter("bitwardenjson", async () => null, organizationId);
       result = await importer.parse(JSON.stringify(data));
@@ -1805,7 +1898,10 @@
       // Temporary JSON references must never become real vault IDs.
       views.forEach((view, index) => { view.id = directories[index].id ?? null; });
       for (const cipher of result.ciphers) cipher.folderId = null;
-      loginImports.set(result, { userId, organizationId, count: records.length, target });
+      loginImports.set(result, { userId, organizationId, count: records.length, scoped,
+        destinations: scoped ? directories.map(({ id, name }) => ({ id, name, organizationId })) : undefined,
+        collectionIds: scoped ? data.items.map((item) => item.collectionIds[0]) : undefined,
+        target: target && { id: target.id, name: target.name, organizationId: target.organizationId } });
     } catch (error) {
       component.toastService.showToast({ variant: "error", message: error.message || "无法读取登录项。" });
       return;
@@ -1863,13 +1959,26 @@
   }
 
   async function importOrganization(service, orgId, userId, collections, request, firstValueFrom, result) {
+    const plan = loginImports.get(result);
+    if (plan?.scoped) {
+      const org = (await firstValueFrom(service.vwOrganizations.organizations$(userId))).find((o) => o.id === orgId);
+      const existing = await firstValueFrom(service.collectionService.decryptedCollections$(userId));
+      const target = writableTarget(existing, org, plan.target);
+      for (const destination of plan.destinations) {
+        const current = writableTarget(existing, org, destination);
+        if (current.id !== target.id && !isDescendant(current, target)) throw new Error("子集合路径已变更。");
+      }
+      await checkLoginImport(service, userId, orgId, result, request, firstValueFrom);
+      return service.importApiService.apiService.send("POST",
+        "/organizations/" + encodeURIComponent(orgId) + "/collections/" + encodeURIComponent(target.id) + "/import-logins",
+        { ciphers: request.ciphers, collectionIds: plan.collectionIds }, true, false);
+    }
     if (collections?.length) {
       const organizations = await firstValueFrom(service.vwOrganizations.organizations$(userId));
       const org = organizations.find((o) => o.id === orgId);
-      if (!org) throw new Error("当前账号无法访问导入的组织。");
+      if (!org || (plan && !org.isAdmin)) throw new Error("当前账号无法访问导入的组织。");
       if (org.canViewAllCollections) {
         const existing = await firstValueFrom(service.vwCollections.collectionAdminViews$(orgId, userId));
-        const plan = loginImports.get(result);
         if (plan) {
           const find = directoryIndex(existing.filter((c) => c.organizationId === orgId));
           if ((plan.target && find(plan.target.name)?.id !== plan.target.id) ||
@@ -2234,6 +2343,7 @@
 
   return { start, registerScrollHost, unregisterScrollHost, registerCollectionDialog,
     parseLoginText, planLoginImport, importLoginText, importPersonal,
+    importDestination, resetImportTarget, collectionImportTarget, openCollectionImport, setupCollectionImport, scopedLoginImport,
     collectionTemplate, missingChildren, applyCollectionTemplate,
     canEditDescendantReaders, saveDescendantReaders, keepReaderDraft,
     saveCollection, createCollection, importOrganization, collectionPathError, nestedCollectionTraverse,

@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use diesel::prelude::*;
 
 use crate::{
@@ -13,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    CipherId, Collection, CollectionGroup, CollectionId, CollectionInheritance, CollectionUser, MembershipId,
-    OrganizationId,
+    Cipher, CipherId, Collection, CollectionGroup, CollectionId, CollectionInheritance, CollectionUser, MembershipId,
+    OrganizationId, UserId,
 };
 
 #[derive(Default)]
@@ -83,6 +85,84 @@ pub struct CollectionUpdate {
 }
 
 impl CollectionUpdate {
+    pub async fn import_logins(
+        org_id: &OrganizationId,
+        target: &CollectionId,
+        user: &UserId,
+        logins: &[Cipher],
+        destinations: &[CollectionId],
+        conn: &DbConn,
+    ) -> EmptyResult {
+        conn.run(move |conn| {
+            Self::insert_logins(org_id, target, user, logins, destinations, crate::CONFIG.org_groups_enabled(), conn)
+        })
+        .await
+    }
+
+    fn insert_logins(
+        org_id: &OrganizationId,
+        target: &CollectionId,
+        user: &UserId,
+        logins: &[Cipher],
+        destinations: &[CollectionId],
+        groups_enabled: bool,
+        conn: &mut DbConnInner,
+    ) -> EmptyResult {
+        conn.transaction(|conn| {
+            CollectionInheritance::lock(org_id, conn)?;
+            if logins.is_empty() || destinations.len() != logins.len() {
+                err!("Each login requires one destination");
+            }
+            let targets: HashSet<_> = std::iter::once(target).chain(destinations).collect();
+            let mut parents = HashMap::new();
+            if targets.len() > 1 {
+                parents.extend(
+                    collection_parents::table
+                        .filter(collection_parents::org_uuid.eq(org_id))
+                        .select((collection_parents::collection_uuid, collection_parents::parent_uuid))
+                        .load::<(CollectionId, Option<CollectionId>)>(conn)?,
+                );
+            }
+            for id in targets {
+                let collection = collections::table
+                    .find(id)
+                    .filter(collections::org_uuid.eq(org_id))
+                    .first::<Collection>(conn)
+                    .optional()?;
+                if !collection
+                    .is_some_and(|c| !c.is_item_access() && c.writable_in_transaction(user, groups_enabled, conn))
+                {
+                    err!("Collection unavailable or not writable");
+                }
+                let mut cursor = id;
+                let mut seen = HashSet::new();
+                while cursor != target {
+                    let Some(Some(parent)) = parents.get(cursor) else {
+                        err!("无法验证子集合层级，请联系管理员检查集合路径");
+                    };
+                    if !seen.insert(cursor) {
+                        err!("Invalid collection hierarchy");
+                    }
+                    cursor = parent;
+                }
+            }
+            for (login, destination) in logins.iter().zip(destinations) {
+                if login.atype != 1 || login.organization_uuid.as_ref() != Some(org_id) || login.user_uuid.is_some() {
+                    err!("Expected an organization login");
+                }
+                diesel::insert_into(ciphers::table).values(login).execute(conn)?;
+                diesel::insert_into(ciphers_collections::table)
+                    .values((
+                        ciphers_collections::cipher_uuid.eq(&login.uuid),
+                        ciphers_collections::collection_uuid.eq(destination),
+                    ))
+                    .execute(conn)?;
+            }
+            Self::update_org_revision(org_id, conn)?;
+            Ok(())
+        })
+    }
+
     pub async fn save_item_access(
         org_id: OrganizationId,
         cipher_id: CipherId,

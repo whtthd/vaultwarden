@@ -6,7 +6,7 @@ use crate::{
     CONFIG,
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         schema::{
             ciphers_collections, collections, collections_groups, groups, groups_users, inherited_collection_readers,
             users_collections, users_organizations,
@@ -490,84 +490,85 @@ impl Collection {
     }
 
     pub async fn is_writable_by_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
+        conn.run(move |conn| self.writable_in_transaction(user_uuid, CONFIG.org_groups_enabled(), conn)).await
+    }
+
+    pub(super) fn writable_in_transaction(
+        &self,
+        user_uuid: &UserId,
+        groups_enabled: bool,
+        conn: &mut DbConnInner,
+    ) -> bool {
         let user_uuid = user_uuid.to_string();
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                collections::table
-                    .filter(collections::uuid.eq(&self.uuid))
-                    .inner_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))
-                            .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::groups_uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                    )
-                    .filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
-                            .or(users_organizations::access_all.eq(true)) // access_all via membership
-                            .or(users_collections::collection_uuid
-                                .eq(&self.uuid) // write access given to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true)) // access_all via group
-                            .or(collections_groups::collections_uuid
-                                .is_not_null() // write access given via group
-                                .and(collections_groups::read_only.eq(false))),
-                    )
-                    .count()
-                    .first::<i64>(conn)
-                    .ok()
-                    .unwrap_or(0)
-                    != 0
-            })
-            .await
+        if groups_enabled {
+            collections::table
+                .filter(collections::uuid.eq(&self.uuid))
+                .inner_join(
+                    users_organizations::table.on(collections::org_uuid
+                        .eq(users_organizations::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid.clone()))
+                        .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
+                )
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(collections::uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::groups_uuid
+                        .eq(groups::uuid)
+                        .and(collections_groups::collections_uuid.eq(collections::uuid))),
+                )
+                .filter(
+                    users_organizations::atype
+                        .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
+                        .or(users_organizations::access_all.eq(true)) // access_all via membership
+                        .or(users_collections::collection_uuid
+                            .eq(&self.uuid) // write access given to collection
+                            .and(users_collections::read_only.eq(false)))
+                        .or(groups::access_all.eq(true)) // access_all via group
+                        .or(collections_groups::collections_uuid
+                            .is_not_null() // write access given via group
+                            .and(collections_groups::read_only.eq(false))),
+                )
+                .count()
+                .first::<i64>(conn)
+                .ok()
+                .unwrap_or(0)
+                != 0
         } else {
-            conn.run(move |conn| {
-                collections::table
-                    .filter(collections::uuid.eq(&self.uuid))
-                    .inner_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))
-                            .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid))),
-                    )
-                    .filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
-                            .or(users_organizations::access_all.eq(true)) // access_all via membership
-                            .or(users_collections::collection_uuid
-                                .eq(&self.uuid) // write access given to collection
-                                .and(users_collections::read_only.eq(false))),
-                    )
-                    .count()
-                    .first::<i64>(conn)
-                    .ok()
-                    .unwrap_or(0)
-                    != 0
-            })
-            .await
+            collections::table
+                .filter(collections::uuid.eq(&self.uuid))
+                .inner_join(
+                    users_organizations::table.on(collections::org_uuid
+                        .eq(users_organizations::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid.clone()))
+                        .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
+                )
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(collections::uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid))),
+                )
+                .filter(
+                    users_organizations::atype
+                        .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
+                        .or(users_organizations::access_all.eq(true)) // access_all via membership
+                        .or(users_collections::collection_uuid
+                            .eq(&self.uuid) // write access given to collection
+                            .and(users_collections::read_only.eq(false))),
+                )
+                .count()
+                .first::<i64>(conn)
+                .ok()
+                .unwrap_or(0)
+                != 0
         }
     }
 
